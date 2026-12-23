@@ -1,0 +1,9 @@
+symbol: XAUUSD
+server_utc_offset_hours: 2   # فرق توقيت سيرفر الوسيط عن UTC، تأكد منه
+max_tick_age_seconds: 60
+min_bars: 220
+risk_pct: 0.5
+max_lot: 0.5
+max_spread_points: 50
+blackout_minutes: 45
+max_attempts_per_bar: 3
