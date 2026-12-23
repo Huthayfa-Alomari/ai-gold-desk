@@ -16,8 +16,9 @@ class RiskManager:
         account = mt5.account_info()
         if account is None:
             raise RiskRejected("Broker account information is unavailable")
-        if require_demo and self.cfg.demo_only and account.trade_mode != getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0):
-            raise RiskRejected("Execution is restricted to a DEMO account")
+        # All order approvals are DEMO-only, regardless of a local config edit.
+        if require_demo and account.trade_mode != getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0):
+            raise RiskRejected("Execution is DEMO-only; live accounts are blocked in this build")
         return account
 
     def _daily_limits(self, account):
@@ -86,19 +87,18 @@ class RiskManager:
         actual_loss = mt5.order_calc_profit(order_type, self.cfg.symbol, volume, entry, sl)
         if actual_loss is None or abs(float(actual_loss)) > budget * 1.005:
             raise RiskRejected("Volume exceeds cash risk budget")
-        return {
-            "symbol": self.cfg.symbol, "direction": side, "entry_reference": entry,
-            "stop_loss": sl, "take_profit": tp, "volume": volume, "atr": float(atr),
-            "spread_points": float(spread), "rr": float(rr),
-            "equity_snapshot": float(account.equity), "created_at": time.time(),
-        }
+        return {"symbol": self.cfg.symbol, "direction": side, "entry_reference": entry,
+                "stop_loss": sl, "take_profit": tp, "volume": volume, "atr": float(atr),
+                "spread_points": float(spread), "rr": float(rr),
+                "equity_snapshot": float(account.equity), "created_at": time.time()}
 
     def revalidate(self, plan):
         if time.time() - float(plan["created_at"]) > self.cfg.approval_ttl_seconds:
             raise RiskRejected("Approval expired")
-        refreshed = self.build_plan({
-            "direction": plan["direction"], "stop_loss": plan["stop_loss"], "take_profit": plan["take_profit"]
-        }, float(plan["atr"]), require_demo=True)
+        refreshed = self.build_plan(
+            {"direction": plan["direction"], "stop_loss": plan["stop_loss"], "take_profit": plan["take_profit"]},
+            float(plan["atr"]), require_demo=True,
+        )
         drift = abs(refreshed["entry_reference"] - float(plan["entry_reference"]))
         if drift > self.cfg.max_entry_drift_atr * float(plan["atr"]):
             raise RiskRejected("Price moved too far since approval request")
@@ -110,6 +110,16 @@ class ExecutionGateway:
 
     def _send_market_order(self, plan):
         tick = self.risk.data.tick()
+        info = mt5.symbol_info(plan["symbol"])
+        if info is None:
+            raise RiskRejected("Symbol specification disappeared before order send")
+        fill_flags = int(getattr(info, "filling_mode", 0))
+        if fill_flags & int(getattr(mt5, "SYMBOL_FILLING_IOC", 2)):
+            filling = mt5.ORDER_FILLING_IOC
+        elif fill_flags & int(getattr(mt5, "SYMBOL_FILLING_FOK", 1)):
+            filling = mt5.ORDER_FILLING_FOK
+        else:
+            filling = mt5.ORDER_FILLING_RETURN
         buy = plan["direction"] == "BUY"
         request = {
             "action": mt5.TRADE_ACTION_DEAL, "symbol": plan["symbol"],
@@ -118,7 +128,7 @@ class ExecutionGateway:
             "price": float(tick.ask if buy else tick.bid),
             "sl": float(plan["stop_loss"]), "tp": float(plan["take_profit"]),
             "deviation": int(self.cfg.deviation_points), "magic": int(self.cfg.magic_number),
-            "comment": "AI_GOLD_DESK", "type_time": mt5.ORDER_TIME_GTC,
+            "comment": "AI_GOLD_DESK", "type_time": mt5.ORDER_TIME_GTC, "type_filling": filling,
         }
         result = mt5.order_send(request)
         if result is None:

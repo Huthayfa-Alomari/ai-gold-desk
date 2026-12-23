@@ -1,8 +1,9 @@
-"""SQLite persistence for bar claims, one-time approvals and audit events."""
+"""SQLite persistence for bar claims, single-use approvals and audit events."""
 from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -21,19 +22,28 @@ class Store:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL NOT NULL,
                 event TEXT NOT NULL, payload_json TEXT NOT NULL)""")
 
+    @contextmanager
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA busy_timeout=15000")
-        return db
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     def claim(self, symbol: str, bar: int, max_attempts: int) -> bool:
         with self._connect() as db:
             db.execute("INSERT OR IGNORE INTO meetings VALUES(?,?,0,0)", (symbol, bar))
             cur = db.execute("UPDATE meetings SET attempts=attempts+1 WHERE symbol=? AND bar=? AND done=0 AND attempts<?",
                              (symbol, bar, max_attempts))
-            return cur.rowcount == 1
+            claimed = cur.rowcount == 1
+        return claimed
 
     def done(self, symbol: str, bar: int) -> None:
         with self._connect() as db:
@@ -63,21 +73,17 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
             if row is None or row["status"] != "PENDING":
-                db.rollback()
                 return None
             if float(row["expires_at"]) <= now:
                 db.execute("UPDATE approvals SET status='EXPIRED', decided_at=? WHERE approval_id=?", (now, approval_id))
-                db.commit()
                 return None
             cur = db.execute("UPDATE approvals SET status=?, decided_by=?, decided_at=? "
                              "WHERE approval_id=? AND status='PENDING' AND expires_at>?",
                              (decision, actor, now, approval_id, now))
             if cur.rowcount != 1:
-                db.rollback()
                 return None
             saved = db.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
-            db.commit()
-        result = dict(saved)
+            result = dict(saved)
         result["payload"] = json.loads(result.pop("payload_json"))
         self.append_event("approval_" + decision.lower(), {"approval_id": approval_id, "actor": actor})
         return result
@@ -85,12 +91,14 @@ class Store:
     def expire_pending(self) -> int:
         with self._connect() as db:
             cur = db.execute("UPDATE approvals SET status='EXPIRED' WHERE status='PENDING' AND expires_at<=?", (time.time(),))
-            return cur.rowcount
+            changed = cur.rowcount
+        return changed
 
     def pending_count(self) -> int:
         with self._connect() as db:
-            return int(db.execute("SELECT COUNT(*) FROM approvals WHERE status='PENDING' AND expires_at>?",
-                                  (time.time(),)).fetchone()[0])
+            count = int(db.execute("SELECT COUNT(*) FROM approvals WHERE status='PENDING' AND expires_at>?",
+                                   (time.time(),)).fetchone()[0])
+        return count
 
     def append_event(self, event: str, payload: dict[str, Any]) -> None:
         with self._connect() as db:
