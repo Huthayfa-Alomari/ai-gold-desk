@@ -1,17 +1,77 @@
-# AI Gold Desk (المرحلة 3)
+# AI Gold Desk — Collaborative Edition
 
-## أماكن الملفات
-    ai_gold_desk/
-      main.py  requirements.txt  README.md
-      config/settings.py  config/settings.yaml
-      market_data/engine.py
-      database/store.py
-      tests/test_phase3.py
+منصة تحليل الذهب XAUUSD بلجنة وكلاء ذكاء اصطناعي، مع بوابة مخاطر مستقلة وربط تيليجرام وMT5.
 
-## التشغيل (Windows + MT5 مفتوح)
-1. pip install -r requirements.txt
-2. انقل ملف .env إلى هذا المجلد.
-3. عدّل config/settings.yaml: symbol و server_utc_offset_hours.
-4. اعمل events.txt (UTC)، سطر لكل حدث: 2027-01-08 13:30 NFP
-   بدون حدث قادم في الملف لا يتم التحليل.
-5. python -m pytest tests ثم python main.py
+## ما الذي يفعله النظام؟
+
+- ستة محللين متخصصين: SMC/ICT، Fibonacci، Trend، Price Action، Mean Reversion، News/Macro.
+- جولتان تعاونيتان: الرأي الأول لكل مختص، ثم مراجعة واعتراض متبادل وتحديث المواقف.
+- Red Team مستقل يبحث عن أسباب فشل الصفقة، ثم Chief Trading Officer يصدر BUY / SELL / NONE.
+- Risk Manager برمجي مستقل يراجع الأسعار والسبريد ووقف الخسارة والهدف والعائد للمخاطرة واللوت والخسارة النقدية وحدود الحساب.
+- ثلاثة أوضاع: signal_only، semi_auto (Telegram approval)، autonomous.
+- SQLite لتسجيل الاجتماعات، ومنع إعادة استخدام الموافقات، وانتهاء صلاحيتها، وسجل تدقيق.
+
+## الأمان الافتراضي
+
+الإعداد الافتراضي هو signal_only مع dry_run=true وkill_switch=true وautonomous_enabled=false وdemo_only=true. لا يمكن إرسال أمر حقيقي بهذه القيم. لا تضع بيانات اعتماد أو مفاتيح API داخل GitHub. لا تشغّل النظام على حساب حقيقي.
+
+## المتطلبات
+
+- Windows 10/11.
+- MetaTrader 5 Desktop مثبت ومفتوح، ومسجل الدخول إلى حساب تجريبي.
+- Python 3.11 (64-bit).
+- مفاتيح مزود LLM المطلوبة بواسطة TradingAgents v0.7.1.
+- Telegram Bot تنشئه بنفسك عبر BotFather.
+
+## التثبيت
+
+    py -3.11 -m venv .venv
+    .venv\Scripts\activate
+    python -m pip install --upgrade pip
+    pip install -r requirements.txt
+    copy .env.example .env
+    copy events.example.txt events.txt
+
+افتح .env وأضف TELEGRAM_BOT_TOKEN وTELEGRAM_CHAT_ID ومفاتيح مزود نموذج اللغة التي يتطلبها TradingAgents. لا ترسل هذه المفاتيح في المحادثة ولا ترفع ملف .env للمستودع.
+
+أضف إلى events.txt تقويم الأخبار مرتفعة التأثير بتوقيت UTC، وبالصيغة:
+
+    YYYY-MM-DD HH:MM Event name
+
+يجب تحديث الملف خلال آخر 48 ساعة، وأن يتضمن حدثاً مستقبلياً واحداً على الأقل. عند غياب التقويم أو تقادمه أو عدم صلاحيته يتوقف النظام عن إصدار الصفقات.
+
+## الاختبار والتشغيل
+
+    python -m pytest -q
+    python main.py
+
+يجب أن تكون منصة MT5 مفتوحة، والرمز XAUUSD ظاهراً في Market Watch. بيانات الشموع المستخدمة للتحليل مغلقة فقط. لا تختبر على بيانات حية قبل اجتياز الاختبارات ثم Demo forward testing.
+
+## ربط Telegram
+
+1. أنشئ Bot من BotFather وخذ التوكن.
+2. أرسل للبوت رسالة Start.
+3. استخرج chat_id من getUpdates بعد إرسال الرسالة، أو استخدم بوتاً موثوقاً لمعرفة معرف المحادثة.
+4. ضع TELEGRAM_BOT_TOKEN وTELEGRAM_CHAT_ID في .env.
+5. شغّل البرنامج. في semi_auto تظهر أزرار Approve وReject، ويُستهلك قرار الموافقة مرة واحدة فقط. الموافقة تنتهي بعد الوقت المحدد، وأي انزلاق سعري كبير أو فشل فحص مخاطرة يلغي التنفيذ.
+
+## أوضاع التشغيل
+
+- signal_only: تحليل وإرسال الإشارة فقط. لا أوامر.
+- semi_auto: طلب موافقة على Telegram. لن يُرسل الأمر إلا بعد الموافقة وإعادة التحقق من بيانات السوق. في dry_run لن يُرسل أمر مهما ضغطت.
+- autonomous: محظور افتراضياً. لا تفعّله إلا بعد اختبارات مطولة على Demo، وبعد مراجعة سجل التدقيق وحدود المخاطرة.
+
+أي تغيير من signal_only إلى وضع تنفيذ، أو تعطيل kill_switch أو dry_run، قرار يدوي خارج هذه النسخة. لا تضع بيانات حقيقية في إعدادات المستودع.
+
+## Backtest
+
+    python run_backtest.py 30000
+
+هذا يختبر استراتيجيات القواعد الموجودة تاريخياً، ولا يختبر جودة قرارات LLM أو اللجنة. استخدم بيانات MT5 حقيقية، وراجع السبريد والعمولة والانزلاق وفصل خارج العينة. النتائج التاريخية لا تضمن الربحية المستقبلية.
+
+## الحدود الحالية
+
+- تقويم الأخبار يدوي، وليس مزود تقويم اقتصادي مباشر؛ لذلك يتطلب تحديثاً يدوياً ويفشل بأمان عند التقادم.
+- طبقة Telegram تعتمد على Bot API polling ويجب تشغيلها في نفس جهاز البرنامج.
+- TradingAgents يوفر تحليل الأخبار وعميل النماذج، لكن مفاتيح API وتوافق مزود النموذج يجب إعدادها محلياً.
+- لا يُعد المشروع جاهزاً للتداول الحقيقي بمجرد نجاح الاختبارات الآلية؛ يلزم Demo forward test ومراجعة التنفيذ مع وسيطك.

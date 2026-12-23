@@ -3,9 +3,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-sys.path.insert(0, str(Path(__file__).parents[1]))
-from backtesting.engine import metrics, run
-from strategies.rules import STRATEGIES, Signal
+sys.path.insert(0, str(Path(__file__).parents[0]))
+from engine import metrics, run
+from rules import STRATEGIES, Signal
 
 def frame(n, secs, seed=1):
     c = 2600 + np.random.default_rng(seed).normal(0, 3, n).cumsum()
@@ -26,10 +26,10 @@ def test_no_future_leak(name):
 def test_stop_wins_and_costs_count():
     df = frame(302, 900)
     df.loc[300:, ["open", "high", "low", "close"]] = [100, 120, 80, 100]
-    t = run(lambda *a: Signal("BUY", 90, 110), df, HIGHER, **COSTS)
-    assert (t.r < -1).all() and len(t) == 2
+    trades = run(lambda *a: Signal("BUY", 90, 110), df, HIGHER, **COSTS)
+    assert (trades.r < -1).all() and len(trades) == 2
 
 def test_metrics():
-    t = pd.DataFrame(dict(r=[-1, -1, 3.0], planned_rr=[2, 2, 2]))
-    m = metrics(t)
-    assert (m["net_R"], m["max_dd_R"], m["max_losses_in_row"], m["profit_factor"]) == (1, 2, 2, 1.5)
+    trades = pd.DataFrame(dict(r=[-1, -1, 3.0], planned_rr=[2, 2, 2]))
+    result = metrics(trades)
+    assert (result["net_R"], result["max_dd_R"], result["max_losses_in_row"], result["profit_factor"]) == (1, 2, 2, 1.5)

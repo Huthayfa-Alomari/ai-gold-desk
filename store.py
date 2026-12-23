@@ -1,21 +1,103 @@
-"""One meeting per closed bar, surviving restarts, with a retry cap."""
+"""SQLite persistence for bar claims, one-time approvals and audit events."""
+from __future__ import annotations
+import json
 import sqlite3
+import time
 from pathlib import Path
+from typing import Any
 
 class Store:
     def __init__(self, path: Path | str = "gold_desk.db") -> None:
-        self.db = sqlite3.connect(path)
-        self.db.execute("CREATE TABLE IF NOT EXISTS meetings("
-                        "symbol TEXT, bar INTEGER, attempts INTEGER, done INTEGER, "
-                        "PRIMARY KEY(symbol, bar))")
+        self.path = str(path)
+        with self._connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS meetings(
+                symbol TEXT NOT NULL, bar INTEGER NOT NULL, attempts INTEGER NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(symbol, bar))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS approvals(
+                approval_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL,
+                created_at REAL NOT NULL, expires_at REAL NOT NULL,
+                status TEXT NOT NULL, decided_by TEXT, decided_at REAL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS audit(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL NOT NULL,
+                event TEXT NOT NULL, payload_json TEXT NOT NULL)""")
+
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=15)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA busy_timeout=15000")
+        return db
 
     def claim(self, symbol: str, bar: int, max_attempts: int) -> bool:
-        with self.db:
-            self.db.execute("INSERT OR IGNORE INTO meetings VALUES(?,?,0,0)", (symbol, bar))
-            cur = self.db.execute("UPDATE meetings SET attempts=attempts+1 WHERE symbol=? "
-                                  "AND bar=? AND done=0 AND attempts<?", (symbol, bar, max_attempts))
-        return cur.rowcount == 1
+        with self._connect() as db:
+            db.execute("INSERT OR IGNORE INTO meetings VALUES(?,?,0,0)", (symbol, bar))
+            cur = db.execute("UPDATE meetings SET attempts=attempts+1 WHERE symbol=? AND bar=? AND done=0 AND attempts<?",
+                             (symbol, bar, max_attempts))
+            return cur.rowcount == 1
 
     def done(self, symbol: str, bar: int) -> None:
-        with self.db:
-            self.db.execute("UPDATE meetings SET done=1 WHERE symbol=? AND bar=?", (symbol, bar))
+        with self._connect() as db:
+            db.execute("UPDATE meetings SET done=1 WHERE symbol=? AND bar=?", (symbol, bar))
+
+    def create_approval(self, approval_id: str, payload: dict[str, Any], ttl: int) -> None:
+        now = time.time()
+        with self._connect() as db:
+            db.execute("INSERT INTO approvals VALUES(?,?,?,?, 'PENDING', NULL, NULL)",
+                       (approval_id, json.dumps(payload, ensure_ascii=False), now, now + ttl))
+        self.append_event("approval_created", {"approval_id": approval_id, "expires_at": now + ttl})
+
+    def get_approval(self, approval_id: str):
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["payload"] = json.loads(item.pop("payload_json"))
+        return item
+
+    def decide_approval(self, approval_id: str, decision: str, actor: str):
+        if decision not in {"APPROVED", "REJECTED"}:
+            raise ValueError("Invalid approval decision")
+        now = time.time()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
+            if row is None or row["status"] != "PENDING":
+                db.rollback()
+                return None
+            if float(row["expires_at"]) <= now:
+                db.execute("UPDATE approvals SET status='EXPIRED', decided_at=? WHERE approval_id=?", (now, approval_id))
+                db.commit()
+                return None
+            cur = db.execute("UPDATE approvals SET status=?, decided_by=?, decided_at=? "
+                             "WHERE approval_id=? AND status='PENDING' AND expires_at>?",
+                             (decision, actor, now, approval_id, now))
+            if cur.rowcount != 1:
+                db.rollback()
+                return None
+            saved = db.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
+            db.commit()
+        result = dict(saved)
+        result["payload"] = json.loads(result.pop("payload_json"))
+        self.append_event("approval_" + decision.lower(), {"approval_id": approval_id, "actor": actor})
+        return result
+
+    def expire_pending(self) -> int:
+        with self._connect() as db:
+            cur = db.execute("UPDATE approvals SET status='EXPIRED' WHERE status='PENDING' AND expires_at<=?", (time.time(),))
+            return cur.rowcount
+
+    def pending_count(self) -> int:
+        with self._connect() as db:
+            return int(db.execute("SELECT COUNT(*) FROM approvals WHERE status='PENDING' AND expires_at>?",
+                                  (time.time(),)).fetchone()[0])
+
+    def append_event(self, event: str, payload: dict[str, Any]) -> None:
+        with self._connect() as db:
+            db.execute("INSERT INTO audit(created_at,event,payload_json) VALUES(?,?,?)",
+                       (time.time(), event, json.dumps(payload, ensure_ascii=False, default=str)))
+
+    def recent_events(self, limit: int = 100):
+        with self._connect() as db:
+            rows = db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(row) for row in rows]

@@ -1,0 +1,5 @@
+# Copy locally to events.txt and refresh it at least every 48 hours.
+# All times are UTC. Add high-impact scheduled events only.
+# Format: YYYY-MM-DD HH:MM Event name
+# Example only — replace with the actual current economic calendar:
+# 2027-01-08 13:30 US Employment Situation

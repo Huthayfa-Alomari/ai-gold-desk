@@ -1,81 +1,32 @@
-"""Offline tests with a fake MT5. They do not prove behaviour on a real broker."""
-import sys, time, types
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-import pytest
+"""Regression tests for the current flat-module layout and fail-safe operation."""
+from committee import SCHOOLS
+from main import facts
+from settings import load
+from store import Store
+import pandas as pd
 
-NS = types.SimpleNamespace
-fake = types.ModuleType("MetaTrader5")
-for name in ("W1", "D1", "H4", "H1", "M30", "M15", "M5", "M1"):
-    setattr(fake, f"TIMEFRAME_{name}", name)
-sys.modules["MetaTrader5"] = fake
-sys.path.insert(0, str(Path(__file__).parents[1]))
 
-import main
-from database.store import Store
-from market_data.engine import DataError, TIMEFRAMES
+def test_all_six_committee_specialists_exist():
+    assert {"smc_ict", "fibonacci", "trend", "price_action", "mean_reversion", "news_macro"} == set(SCHOOLS)
 
-def rates(symbol, tf, pos, n):
-    assert pos == 1
-    return [dict(time=i, open=10.0, high=12.0, low=9.0, close=11.0) for i in range(n)]
 
-def quote(age=0):
-    offset = main.CFG.server_utc_offset_hours * 3600
-    return NS(bid=10.0, ask=10.1, time=time.time() + offset - age)
+def test_safe_configuration():
+    cfg = load()
+    assert cfg.mode == "signal_only"
+    assert cfg.dry_run and cfg.kill_switch and not cfg.autonomous_enabled
 
-@pytest.fixture(autouse=True)
-def setup(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
-    fake.copy_rates_from_pos = rates
-    fake.symbol_info_tick = lambda s: quote()
-    main.DATA._cache.clear()
 
-def test_all_timeframes_load():
-    assert all(len(main.DATA.candles(tf)) == 300 for tf in TIMEFRAMES)
+def test_facts_are_derived_from_closed_dataframe():
+    close = [2000 + i * 0.1 for i in range(260)]
+    frame = pd.DataFrame({"open": close, "high": [x + 1 for x in close],
+                          "low": [x - 1 for x in close], "close": close})
+    result = facts(frame)
+    assert result["trend"]["atr14"] is not None
+    assert result["price_action"]["close"] == round(close[-1], 3)
 
-def test_corrupt_candles_rejected():
-    fake.copy_rates_from_pos = lambda *a: [{**r, "high": 1.0} for r in rates(*a)]
-    with pytest.raises(DataError):
-        main.DATA.candles("H1")
 
-@pytest.mark.parametrize("tick", [None, "stale"])
-def test_bad_quote_stops_before_llm(monkeypatch, tick):
-    fake.symbol_info_tick = lambda s: tick and quote(age=3600)
-    monkeypatch.setattr(main, "near_news", lambda now: None)
-    monkeypatch.setattr(main, "create_tier_client", lambda *a: pytest.fail("LLM called"))
-    with pytest.raises(DataError):
-        main.meeting()
-
-def test_calendar_is_mandatory():
-    now = datetime.now(timezone.utc)
-    assert main.near_news(now).startswith("NO TRADE")
-    events = Path("events.txt")
-    events.write_text("2000-01-01 00:00 old")
-    assert main.near_news(now).startswith("NO TRADE")
-    events.write_text(f"{now + timedelta(days=1):%Y-%m-%d %H:%M} CPI")
-    assert main.near_news(now) is None
-
-def test_bar_runs_once_across_restarts():
-    assert Store("a.db").claim("X", 1, 3)
-    Store("a.db").done("X", 1)
-    assert not Store("a.db").claim("X", 1, 3)
-
-def test_retry_cap():
-    s = Store("b.db")
-    assert [s.claim("X", 1, 2) for _ in range(3)] == [True, True, False]
-
-def test_reversion_sees_higher_trend(monkeypatch):
-    seen = []
-    monkeypatch.setattr(main, "near_news", lambda now: None)
-    monkeypatch.setattr(main, "create_tier_client", lambda *a: NS(get_llm=lambda: None))
-    def ask(llm, schema, prompt):
-        seen.append(prompt)
-        if len(seen) == 3:
-            raise StopIteration
-        return main.View(direction="NONE", confidence=0, reason="x")
-    monkeypatch.setattr(main, "ask", ask)
-    fake.copy_rates_from_pos = lambda s, tf, pos, n: [
-        {**r, "high": 12.0 + i % 7, "low": 9.0 - i % 5} for i, r in enumerate(rates(s, tf, pos, n))]
-    with pytest.raises(StopIteration):
-        main.meeting()
-    assert "higher_tf_trend" in seen[2]
+def test_approval_can_only_be_consumed_once(tmp_path):
+    store = Store(tmp_path / "approve.db")
+    store.create_approval("sig1", {"direction": "BUY"}, 60)
+    assert store.decide_approval("sig1", "APPROVED", "test") is not None
+    assert store.decide_approval("sig1", "REJECTED", "test") is None

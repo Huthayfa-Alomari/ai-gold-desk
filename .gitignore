@@ -1,0 +1,12 @@
+.env
+events.txt
+*.db
+*.db-shm
+*.db-wal
+macro_*.json
+signals.csv
+trades_*.csv
+backtest_summary.csv
+__pycache__/
+.pytest_cache/
+.venv/

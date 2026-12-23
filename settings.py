@@ -1,18 +1,34 @@
 from pathlib import Path
+from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     symbol: str = "XAUUSD"
-    server_utc_offset_hours: float = Field(ge=-12, le=14)
-    max_tick_age_seconds: int = Field(gt=0)
-    min_bars: int = Field(ge=220)
-    risk_pct: float = Field(gt=0, le=2)
-    max_lot: float = Field(gt=0)
-    max_spread_points: int = Field(gt=0)
-    blackout_minutes: int = Field(ge=0)
-    max_attempts_per_bar: int = Field(ge=1)
+    server_utc_offset_hours: float = Field(default=2, ge=-12, le=14)
+    max_tick_age_seconds: int = Field(default=60, gt=0)
+    min_bars: int = Field(default=220, ge=200)
+    risk_pct: float = Field(default=0.5, gt=0, le=2)
+    max_lot: float = Field(default=0.5, gt=0)
+    max_spread_points: int = Field(default=50, gt=0)
+    blackout_minutes: int = Field(default=45, ge=0)
+    max_attempts_per_bar: int = Field(default=3, ge=1)
+    mode: Literal["signal_only", "semi_auto", "autonomous"] = "signal_only"
+    dry_run: bool = True
+    kill_switch: bool = True
+    autonomous_enabled: bool = False
+    demo_only: bool = True
+    max_daily_loss_pct: float = Field(default=2.0, gt=0, le=10)
+    max_open_positions: int = Field(default=1, ge=1)
+    max_trades_per_day: int = Field(default=5, ge=1)
+    approval_ttl_seconds: int = Field(default=90, ge=15, le=900)
+    max_entry_drift_atr: float = Field(default=0.25, gt=0, le=1)
+    min_rr: float = Field(default=1.5, ge=1)
+    min_sl_atr: float = Field(default=0.8, gt=0)
+    max_sl_atr: float = Field(default=3.0, gt=0)
+    magic_number: int = Field(default=20251218, ge=1)
+    deviation_points: int = Field(default=20, ge=0)
 
 def load(path: Path = Path(__file__).with_name("settings.yaml")) -> Settings:
-    return Settings(**yaml.safe_load(path.read_text(encoding="utf-8")))
+    return Settings(**(yaml.safe_load(path.read_text(encoding="utf-8")) or {}))
