@@ -1,13 +1,14 @@
 """SQLite persistence for bar claims, single-use approvals and audit events."""
 from __future__ import annotations
-import json
 import hashlib
 import hmac
+import json
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
 
 class Store:
     def __init__(self, path: Path | str = "gold_desk.db") -> None:
@@ -19,8 +20,12 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS approvals(
                 approval_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL,
                 created_at REAL NOT NULL, expires_at REAL NOT NULL,
-                status TEXT NOT NULL, decided_by TEXT, decided_at REAL,\n                proposal_hash TEXT NOT NULL DEFAULT '')""")
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(approvals)")}\n            if "proposal_hash" not in columns:\n                db.execute("ALTER TABLE approvals ADD COLUMN proposal_hash TEXT NOT NULL DEFAULT ''")\n            db.execute("""CREATE TABLE IF NOT EXISTS audit(
+                status TEXT NOT NULL, decided_by TEXT, decided_at REAL,
+                proposal_hash TEXT NOT NULL DEFAULT '')""")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(approvals)")}
+            if "proposal_hash" not in columns:
+                db.execute("ALTER TABLE approvals ADD COLUMN proposal_hash TEXT NOT NULL DEFAULT ''")
+            db.execute("""CREATE TABLE IF NOT EXISTS audit(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL NOT NULL,
                 event TEXT NOT NULL, payload_json TEXT NOT NULL)""")
 
@@ -61,10 +66,12 @@ class Store:
         now = time.time()
         proposal_hash = self._proposal_hash(payload)
         with self._connect() as db:
-            db.execute("INSERT INTO approvals(approval_id,payload_json,created_at,expires_at,status,decided_by,decided_at,proposal_hash) "
-                       "VALUES(?,?,?,?, 'PENDING', NULL, NULL, ?)",
-                       (approval_id, json.dumps(payload, ensure_ascii=False, allow_nan=False),
-                        now, now + ttl, proposal_hash))
+            db.execute(
+                "INSERT INTO approvals(approval_id,payload_json,created_at,expires_at,status,decided_by,decided_at,proposal_hash) "
+                "VALUES(?,?,?,?, 'PENDING', NULL, NULL, ?)",
+                (approval_id, json.dumps(payload, ensure_ascii=False, allow_nan=False),
+                 now, now + ttl, proposal_hash),
+            )
         self.append_event("approval_created", {"approval_id": approval_id,
                                                 "proposal_hash": proposal_hash[:16],
                                                 "expires_at": now + ttl})
@@ -84,6 +91,7 @@ class Store:
             raise ValueError("Invalid approval decision")
         now = time.time()
         hash_mismatch = False
+        result = None
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
@@ -92,21 +100,19 @@ class Store:
             stored_hash = str(row["proposal_hash"] or "")
             if not stored_hash or not hmac.compare_digest(stored_hash[:16], expected_hash):
                 hash_mismatch = True
-            if hash_mismatch:
-                pass
             elif float(row["expires_at"]) <= now:
-                db.execute("UPDATE approvals SET status='EXPIRED', decided_at=? WHERE approval_id=?", (now, approval_id))
-                return None
-            if not hash_mismatch and float(row["expires_at"]) > now:
-                cur = db.execute("UPDATE approvals SET status=?, decided_by=?, decided_at=? "
-                                 "WHERE approval_id=? AND status='PENDING' AND expires_at>?",
-                                 (decision, actor, now, approval_id, now))
+                db.execute("UPDATE approvals SET status='EXPIRED', decided_at=? WHERE approval_id=?",
+                           (now, approval_id))
+            else:
+                cur = db.execute(
+                    "UPDATE approvals SET status=?, decided_by=?, decided_at=? "
+                    "WHERE approval_id=? AND status='PENDING' AND expires_at>?",
+                    (decision, actor, now, approval_id, now),
+                )
                 if cur.rowcount != 1:
                     return None
                 saved = db.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
                 result = dict(saved)
-            else:
-                result = None
         if hash_mismatch:
             self.append_event("approval_hash_mismatch", {"approval_id": approval_id})
             return None
@@ -120,7 +126,8 @@ class Store:
 
     def expire_pending(self) -> int:
         with self._connect() as db:
-            cur = db.execute("UPDATE approvals SET status='EXPIRED' WHERE status='PENDING' AND expires_at<=?", (time.time(),))
+            cur = db.execute("UPDATE approvals SET status='EXPIRED' WHERE status='PENDING' AND expires_at<=?",
+                             (time.time(),))
             changed = cur.rowcount
         return changed
 
