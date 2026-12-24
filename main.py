@@ -10,7 +10,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from committee import run_committee
-from contracts import FinalDecision, RiskDecision
+from contracts import FinalDecision, RiskDecision, validate_proposal_plan_binding
 from scanner import build_market_snapshot, facts
 from execution import ExecutionGateway, RiskManager, RiskRejected
 from market_data_engine import DataError, MarketData, TIMEFRAMES, mt5
@@ -180,6 +180,11 @@ def meeting() -> bool:
     try:
         atr = float(market["H1"]["trend"]["atr14"])
         plan = RISK.build_plan(verdict, atr)
+        validate_proposal_plan_binding(
+            final_decision.proposal,
+            plan,
+            max_entry_drift_atr=CFG.max_entry_drift_atr,
+        )
     except (RiskRejected, DataError, TypeError, ValueError) as exc:
         risk_decision = RiskDecision(
             approved=False, reasons=[str(exc)[:500]], checked_at=datetime.now(timezone.utc)
