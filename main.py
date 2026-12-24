@@ -11,6 +11,7 @@ import pandas as pd
 from dotenv import load_dotenv
 
 from committee import run_committee
+from contracts import FinalDecision, RiskDecision
 from execution import ExecutionGateway, RiskManager, RiskRejected
 from market_data_engine import DataError, MarketData, TIMEFRAMES, mt5
 from settings import load
@@ -195,10 +196,16 @@ def meeting() -> bool:
     result = run_committee(market, macro, quick, deep)
     message = committee_summary(result)
     verdict = result["verdict"]
+    final_decision = FinalDecision.model_validate(result["final_decision"])
     STORE.append_event("committee_meeting", result)
+    STORE.append_event("final_decision", final_decision.model_dump(mode="json"))
 
-    if verdict["direction"] == "NONE" or result["red_team"]["should_block"]:
-        reason = "Red Team blocked setup" if result["red_team"]["should_block"] else "Committee returned NONE"
+    # The typed decision contract is the orchestrator's executable gate.
+    if final_decision.decision not in {"BUY", "SELL"} or final_decision.proposal is None:
+        reason = (
+            "Red Team blocked setup" if final_decision.red_team_blocked
+            else "Committee abstained or proposal failed validation"
+        )
         if TELEGRAM.configured:
             TELEGRAM.send_text(message + f"\nNO TRADE — {reason}")
         logging.info("NO TRADE — %s", reason)
@@ -208,11 +215,38 @@ def meeting() -> bool:
         atr = float(market["H1"]["trend"]["atr14"])
         plan = RISK.build_plan(verdict, atr)
     except (RiskRejected, DataError, TypeError, ValueError) as exc:
+        risk_decision = RiskDecision(
+            approved=False, reasons=[str(exc)[:500]], checked_at=datetime.now(timezone.utc)
+        )
+        rejected_data = final_decision.model_dump(mode="python")
+        rejected_data.update({
+            "decision": "WAIT",
+            "risk_approved": False,
+            "rationale": f"Risk Manager veto: {exc}",
+        })
+        rejected_final = FinalDecision.model_validate(rejected_data)
+        STORE.append_event("risk_decision", risk_decision.model_dump(mode="json"))
+        STORE.append_event("final_decision", rejected_final.model_dump(mode="json"))
         logging.warning("Risk Manager veto: %s", exc)
         STORE.append_event("risk_veto", {"reason": str(exc), "verdict": verdict})
         if TELEGRAM.configured:
             TELEGRAM.send_text(message + f"\nNO TRADE — Risk Manager veto: {exc}")
         return True
+
+    risk_decision = RiskDecision(
+        approved=True,
+        reasons=["risk_limits_passed"],
+        risk_cash=float(plan["equity_snapshot"]) * CFG.risk_pct / 100,
+        risk_pct=CFG.risk_pct,
+        approved_volume=float(plan["volume"]),
+        checked_at=datetime.now(timezone.utc),
+    )
+    approved_data = final_decision.model_dump(mode="python")
+    approved_data["risk_approved"] = True
+    final_decision = FinalDecision.model_validate(approved_data)
+    result["final_decision"] = final_decision.model_dump(mode="json")
+    STORE.append_event("risk_decision", risk_decision.model_dump(mode="json"))
+    STORE.append_event("final_decision", result["final_decision"])
 
     signal_id = uuid.uuid4().hex[:16]
     plan["signal_id"] = signal_id
