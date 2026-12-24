@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import sqlite3
+import secrets
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,10 +22,13 @@ class Store:
                 approval_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL,
                 created_at REAL NOT NULL, expires_at REAL NOT NULL,
                 status TEXT NOT NULL, decided_by TEXT, decided_at REAL,
-                proposal_hash TEXT NOT NULL DEFAULT '')""")
+                proposal_hash TEXT NOT NULL DEFAULT '',
+                approval_token TEXT NOT NULL DEFAULT '')""")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(approvals)")}
             if "proposal_hash" not in columns:
                 db.execute("ALTER TABLE approvals ADD COLUMN proposal_hash TEXT NOT NULL DEFAULT ''")
+            if "approval_token" not in columns:
+                db.execute("ALTER TABLE approvals ADD COLUMN approval_token TEXT NOT NULL DEFAULT ''")
             db.execute("""CREATE TABLE IF NOT EXISTS audit(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL NOT NULL,
                 event TEXT NOT NULL, payload_json TEXT NOT NULL)""")
@@ -65,17 +69,18 @@ class Store:
     def create_approval(self, approval_id: str, payload: dict[str, Any], ttl: int) -> str:
         now = time.time()
         proposal_hash = self._proposal_hash(payload)
+        approval_token = secrets.token_hex(16)
         with self._connect() as db:
             db.execute(
-                "INSERT INTO approvals(approval_id,payload_json,created_at,expires_at,status,decided_by,decided_at,proposal_hash) "
-                "VALUES(?,?,?,?, 'PENDING', NULL, NULL, ?)",
+                "INSERT INTO approvals(approval_id,payload_json,created_at,expires_at,status,decided_by,decided_at,proposal_hash,approval_token) "
+                "VALUES(?,?,?,?, 'PENDING', NULL, NULL, ?, ?)",
                 (approval_id, json.dumps(payload, ensure_ascii=False, allow_nan=False),
-                 now, now + ttl, proposal_hash),
+                 now, now + ttl, proposal_hash, approval_token),
             )
         self.append_event("approval_created", {"approval_id": approval_id,
                                                 "proposal_hash": proposal_hash[:16],
                                                 "expires_at": now + ttl})
-        return proposal_hash[:16]
+        return approval_token
 
     def get_approval(self, approval_id: str):
         with self._connect() as db:
@@ -86,7 +91,7 @@ class Store:
         item["payload"] = json.loads(item.pop("payload_json"))
         return item
 
-    def decide_approval(self, approval_id: str, decision: str, actor: str, expected_hash: str):
+    def decide_approval(self, approval_id: str, decision: str, actor: str, expected_token: str):
         if decision not in {"APPROVED", "REJECTED"}:
             raise ValueError("Invalid approval decision")
         now = time.time()
@@ -97,8 +102,8 @@ class Store:
             row = db.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
             if row is None or row["status"] != "PENDING":
                 return None
-            stored_hash = str(row["proposal_hash"] or "")
-            if not stored_hash or not hmac.compare_digest(stored_hash[:16], expected_hash):
+            stored_token = str(row["approval_token"] or "")
+            if not stored_token or not hmac.compare_digest(stored_token, expected_token):
                 hash_mismatch = True
             elif float(row["expires_at"]) <= now:
                 db.execute("UPDATE approvals SET status='EXPIRED', decided_at=? WHERE approval_id=?",
@@ -114,7 +119,7 @@ class Store:
                 saved = db.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
                 result = dict(saved)
         if hash_mismatch:
-            self.append_event("approval_hash_mismatch", {"approval_id": approval_id})
+            self.append_event("approval_token_mismatch", {"approval_id": approval_id})
             return None
         if result is None:
             return None
