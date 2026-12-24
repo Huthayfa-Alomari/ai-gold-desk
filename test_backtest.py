@@ -33,3 +33,16 @@ def test_metrics():
     trades = pd.DataFrame(dict(r=[-1, -1, 3.0], planned_rr=[2, 2, 2]))
     result = metrics(trades)
     assert (result["net_R"], result["max_dd_R"], result["max_losses_in_row"], result["profit_factor"]) == (1, 2, 2, 1.5)
+
+
+def test_end_of_data_reports_open_position_without_realizing_it():
+    df = frame(302, 900)
+    df.loc[300:, ["open", "high", "low", "close"]] = [100, 101, 99, 100.5]
+    trades = run(lambda *a: Signal("BUY", 90, 110), df, HIGHER,
+                 include_open=True, **COSTS)
+    opened = trades[trades.status == "OPEN"]
+    assert len(opened) == 1
+    assert pd.isna(opened.iloc[0].closed)
+    assert pd.isna(opened.iloc[0].r)
+    assert opened.iloc[0].mark_to_market_R > 0
+    assert metrics(trades)["trades"] == len(trades[trades.status == "CLOSED"])
