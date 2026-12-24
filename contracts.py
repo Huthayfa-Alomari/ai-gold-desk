@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from math import isfinite
+from math import isclose, isfinite
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -129,6 +129,42 @@ class TradeProposal(ContractModel):
             if any(target >= self.entry for target in self.take_profit):
                 raise ValueError("SELL take_profit levels must be below entry")
         return self
+
+
+def validate_proposal_plan_binding(
+    proposal: TradeProposal,
+    plan: dict[str, Any],
+    *,
+    max_entry_drift_atr: float,
+) -> None:
+    """Reject execution plans that materially differ from the approved committee proposal."""
+    if datetime.now(timezone.utc) >= proposal.expires_at:
+        raise ValueError("Trade proposal expired before plan approval")
+    if plan.get("symbol") != proposal.symbol:
+        raise ValueError("Execution symbol differs from approved proposal")
+    if plan.get("direction") != proposal.direction:
+        raise ValueError("Execution direction differs from approved proposal")
+
+    for plan_key, proposal_value in (
+        ("stop_loss", proposal.stop_loss),
+        ("take_profit", proposal.take_profit[0]),
+    ):
+        try:
+            plan_value = float(plan[plan_key])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"Execution plan is missing valid {plan_key}") from None
+        if not isfinite(plan_value) or not isclose(plan_value, proposal_value, rel_tol=0.0, abs_tol=1e-8):
+            raise ValueError(f"Execution {plan_key} differs from approved proposal")
+
+    try:
+        entry = float(plan["entry_reference"])
+        atr = float(plan["atr"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Execution plan is missing valid entry or ATR") from None
+    if not isfinite(entry) or not isfinite(atr) or atr <= 0:
+        raise ValueError("Execution entry or ATR is invalid")
+    if abs(entry - proposal.entry) > max_entry_drift_atr * atr:
+        raise ValueError("Live entry is too far from approved proposal entry")
 
 
 class RiskDecision(ContractModel):
