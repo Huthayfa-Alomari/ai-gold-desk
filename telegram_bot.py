@@ -4,6 +4,7 @@ import os
 import threading
 import requests
 
+
 class TelegramBot:
     def __init__(self, token=None, chat_id=None):
         self.token = token or os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -65,9 +66,12 @@ class TelegramBot:
                         continue
                     try:
                         action, approval_id, proposal_hash = str(callback.get("data", "")).split("|", 2)
-                        if (action not in {"approve", "reject"} or len(approval_id) > 32
-                                or len(proposal_hash) != 16
-                                or any(ch not in "0123456789abcdef" for ch in proposal_hash):
+                        if (
+                            action not in {"approve", "reject"}
+                            or len(approval_id) > 32
+                            or len(proposal_hash) != 16
+                            or any(ch not in "0123456789abcdef" for ch in proposal_hash)
+                        ):
                             raise ValueError("invalid callback")
                         self._answer(callback_id, "Request received")
                         handler(action, approval_id, actor_id, proposal_hash)
