@@ -20,14 +20,26 @@ def test_claims_survive_restarts_and_retry_cap(tmp_path):
 def test_approval_is_single_use(tmp_path):
     store = Store(tmp_path / "approve.db")
     store.create_approval("id-one", {"direction": "BUY"}, 60)
-    accepted = store.decide_approval("id-one", "APPROVED", "test-user")
+    proposal_hash = store.create_approval("id-one", {"direction": "BUY"}, 60)
+    accepted = store.decide_approval("id-one", "APPROVED", "test-user", proposal_hash)
     assert accepted["payload"]["direction"] == "BUY"
-    assert store.decide_approval("id-one", "REJECTED", "test-user") is None
+    assert store.decide_approval("id-one", "REJECTED", "test-user", proposal_hash) is None
 
 def test_expired_approval_cannot_be_consumed(tmp_path):
     store = Store(tmp_path / "expired.db")
-    store.create_approval("id-two", {"direction": "SELL"}, 60)
+    proposal_hash = store.create_approval("id-two", {"direction": "SELL"}, 60)
     with store._connect() as db:
         db.execute("UPDATE approvals SET expires_at=? WHERE approval_id=?", (time.time() - 1, "id-two"))
-    assert store.decide_approval("id-two", "APPROVED", "test-user") is None
+    assert store.decide_approval("id-two", "APPROVED", "test-user", proposal_hash) is None
     assert store.get_approval("id-two")["status"] == "EXPIRED"
+
+
+
+def test_approval_rejects_wrong_proposal_hash_without_consuming(tmp_path):
+    store = Store(tmp_path / "hash.db")
+    proposal_hash = store.create_approval("id-hash", {"direction": "BUY", "volume": 0.01}, 60)
+    assert store.decide_approval("id-hash", "APPROVED", "test-user", "0" * 16) is None
+    assert store.get_approval("id-hash")["status"] == "PENDING"
+    accepted = store.decide_approval("id-hash", "APPROVED", "test-user", proposal_hash)
+    assert accepted is not None
+    assert accepted["status"] == "APPROVED"
