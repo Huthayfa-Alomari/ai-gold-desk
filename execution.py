@@ -58,7 +58,10 @@ class RiskManager:
             for position in ea_positions
         )
         daily_pnl = realized_pnl + floating_pnl
-        loss_limit = float(account.equity) * self.cfg.max_daily_loss_pct / 100
+        equity = float(account.equity)
+        if not math.isfinite(daily_pnl) or not math.isfinite(equity) or equity <= 0:
+            raise RiskRejected("Daily P/L or account equity is invalid; fail-closed")
+        loss_limit = equity * self.cfg.max_daily_loss_pct / 100
         if daily_pnl <= -loss_limit:
             raise RiskRejected(
                 f"Daily loss limit reached (realized={realized_pnl:.2f}, "
