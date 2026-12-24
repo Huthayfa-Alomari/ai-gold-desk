@@ -202,8 +202,8 @@ def meeting() -> bool:
     risk_decision = RiskDecision(
         approved=True,
         reasons=["risk_limits_passed"],
-        risk_cash=float(plan["equity_snapshot"]) * CFG.risk_pct / 100,
-        risk_pct=CFG.risk_pct,
+        risk_cash=float(plan["risk_cash"]),
+        risk_pct=float(plan["risk_pct"]),
         approved_volume=float(plan["volume"]),
         checked_at=datetime.now(timezone.utc),
     )
