@@ -1,10 +1,17 @@
 """Bar-by-bar backtest on bid candles. Results in R (multiples of risk)."""
 import pandas as pd
 
+
 def run(strategy, entry: pd.DataFrame, higher: pd.DataFrame, *, spread: float, slippage: float,
         commission: float, offset: float = 0, window: int = 300,
-        entry_secs: int = 900, higher_secs: int = 14400) -> pd.DataFrame:
-    """Costs are in price units. An order lives for one bar."""
+        entry_secs: int = 900, higher_secs: int = 14400,
+        include_open: bool = False) -> pd.DataFrame:
+    """Costs are in price units. An order lives for one bar.
+
+    When include_open=True, an unfinished position is returned with status=OPEN,
+    closed=None and r=None. mark_to_market_R is an indicative liquidation value,
+    not a realized backtest return.
+    """
     trades, pos = [], None
     closed_at = higher.time.to_numpy() + higher_secs
     for i in range(window, len(entry)):
@@ -31,10 +38,10 @@ def run(strategy, entry: pd.DataFrame, higher: pd.DataFrame, *, spread: float, s
                 continue
             pos = (d, price, s.stop, s.target, int(bar.time))
         d, price, stop, target, opened = pos
-        ask = 0 if d > 0 else spread                  # sells close at the ask
+        ask = 0 if d > 0 else spread
         low, high, opn = bar.low + ask, bar.high + ask, bar.open + ask
         exit_price = None
-        if (low <= stop) if d > 0 else (high >= stop):      # stop wins ties
+        if (low <= stop) if d > 0 else (high >= stop):
             gap = stop if fresh_limit else (min(stop, opn) if d > 0 else max(stop, opn))
             exit_price = gap - d * slippage
         elif not fresh_limit and ((high >= target) if d > 0 else (low <= target)):
@@ -42,11 +49,32 @@ def run(strategy, entry: pd.DataFrame, higher: pd.DataFrame, *, spread: float, s
         if exit_price is not None:
             r = ((exit_price - price) * d - commission) / abs(price - stop)
             trades.append({"opened": opened, "closed": int(bar.time), "r": r,
-                           "planned_rr": abs(target - price) / abs(price - stop)})
+                           "planned_rr": abs(target - price) / abs(price - stop),
+                           "status": "CLOSED", "mark_to_market_R": None})
             pos = None
-    return pd.DataFrame(trades, columns=["opened", "closed", "r", "planned_rr"])
+
+    if include_open and pos is not None and len(entry):
+        d, price, stop, target, opened = pos
+        last = entry.iloc[-1]
+        # Bid candles: a long is liquidated at bid; a short must be bought back at ask.
+        liquidation_price = float(last.close) + (spread if d < 0 else 0)
+        mtm_r = ((liquidation_price - price) * d - commission) / abs(price - stop)
+        trades.append({"opened": opened, "closed": None, "r": None,
+                       "planned_rr": abs(target - price) / abs(price - stop),
+                       "status": "OPEN", "mark_to_market_R": mtm_r})
+
+    columns = ["opened", "closed", "r", "planned_rr"]
+    if include_open:
+        columns += ["status", "mark_to_market_R"]
+    return pd.DataFrame(trades, columns=columns)
+
 
 def metrics(t: pd.DataFrame) -> dict:
+    # Open positions are reported separately and never treated as realized trades.
+    if "status" in t.columns:
+        t = t[t.status == "CLOSED"]
+    else:
+        t = t[t.r.notna()] if "r" in t.columns else t
     if t.empty:
         return {"trades": 0}
     r = t.r
