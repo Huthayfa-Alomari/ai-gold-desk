@@ -1,120 +1,15 @@
 # AI Gold Desk — Architecture Audit
 
 **Audit date:** 2026-12-25  
-**Audited ref:** `feat/three-operating-modes`  
-**Audited commit:** `1f4321bf284065b6509d61b84466a1ce2bbd1b0b`  
+**Audited branch:** `feat/three-operating-modes`  
+**Current code line:** typed decision contracts, scanner extraction, risk controls, backtest end-of-data reporting, and hash-bound Telegram approvals  
 **Pull request:** [#1](https://github.com/Huthayfa-Alomari/ai-gold-desk/pull/1) — open, draft, not merged
 
-## 1. Scope and method
+## 1. Scope and safety
 
-This is a read-only Phase 1 audit of the branch tree, project documentation, configuration, runtime modules, backtest engine, and current tests. No runtime connection to the user's MT5 terminal, Telegram bot, or local LLM was attempted. No broker order was sent. No changes were made to `main`.
+This is a repository/code and CI review only. No connection to the user's MT5 terminal, Telegram bot, or local Ollama instance was attempted. No broker order was sent and no live-market or Demo execution test is implied.
 
-## 2. Current architecture
-
-The branch is a compact, flat Python application. Its main components are:
-
-- `main.py`: application orchestration, feature extraction, manual news-calendar gate, macro analyst invocation, committee lifecycle, and operating-mode routing.
-- `committee.py`: six role-specific prompts, structured first-round reports, peer debate, Red Team report, and CTO verdict.
-- `market_data_engine.py`: MT5 connection, quote freshness checks, and closed-candle OHLC validation.
-- `rules.py` / `fib.py`: seven deterministic strategy variants, including trend, reversion, price action, SMC, Silver Bullet, and two Fibonacci entries.
-- `engine.py` / `run_backtest.py`: bar-based historical simulation and summary metrics.
-- `execution.py`: independent code risk checks and the sole `mt5.order_send` gateway.
-- `store.py`: SQLite bar claims, approvals, and audit events.
-- `telegram_bot.py`: polling and inline approval callbacks.
-- `settings.py` / `settings.yaml`: validated configuration and fail-safe defaults.
-
-The current branch contains 23 tracked files and a Windows Python 3.11 CI workflow. The existing PR description reports 28 passing tests on Python 3.11; this audit did not rerun that workflow.
-
-## 3. What is already implemented
-
-### Working foundations visible in code
-
-1. Six specialist roles exist as distinct mandates in `SCHOOLS`.
-2. The committee performs independent first opinions and a second peer-review round.
-3. Red Team and CTO use structured Pydantic output.
-4. MT5 candle retrieval starts at position 1, excluding the forming candle.
-5. OHLC values, positive prices, quote age, bid/ask ordering, and minimum bar count are checked.
-6. SQLite approvals are single-use and expire; the decision update is transactionally guarded.
-7. Telegram callbacks validate the configured chat and an allowed actor (or, when no explicit actor ID is configured, require actor ID to equal chat ID).
-8. `execution.py` is documented and implemented as the only order-send module.
-9. Execution revalidation requests a DEMO account before a non-dry-run order can proceed.
-10. The checked-in configuration defaults to Signal Only, dry-run, kill switch on, autonomous disabled, and demo-only.
-11. Existing deterministic strategy/backtest tests include a basic prefix-based future-leak regression test.
-
-## 4. Gaps and risks
-
-| Priority | Finding | Evidence / impact | Recommended action |
-|---|---|---|---|
-| P0 | The current system has no dedicated market-scanner module or typed market snapshot contract. | Feature extraction is currently a function in `main.py`; agents receive a nested dictionary. | Introduce typed, versioned market-data contracts before expanding features. |
-| P0 | Agent outputs are narrower than the target specification. | `AgentReport` contains direction, confidence, thesis, evidence, invalidation, and risks; it does not contain entry/SL/TP, horizon, data freshness, or explicit abstention reason. | Extend schemas compatibly and validate provenance/freshness; do not ask agents to invent missing prices. |
-| P0 | CTO verdict supports BUY/SELL/NONE only. | `ChairVerdict.direction` does not encode WAIT or REJECT distinctly. | Add explicit decision enum and deterministic mapping while preserving legacy NONE handling during migration. |
-| P0 | Risk approval currently happens after the CTO verdict. | `run_committee` completes Red Team and CTO; `main.py` then calls `RiskManager.build_plan`. | Reconcile the required decision sequence. Keep Risk Manager as a hard veto and ensure CTO cannot override a rejection. |
-| P1 | No Time Machine or Monte Carlo module exists. | No historical-scenario evaluator, path simulation, confidence interval, or sample-sufficiency gate is present. | Add a separate simulation package after contracts and deterministic execution semantics are defined. |
-| P1 | Backtest engine is intentionally minimal. | Bar-level simulation; no tick-level fills, partial exits, persistent order states, walk-forward engine, parameter optimizer, or Monte Carlo. | Extend incrementally; preserve current engine as baseline and add deterministic fixture tests. |
-| P1 | Backtest open positions at end-of-data are not reported. | `engine.run` returns closed trades only; a still-open final position is omitted. | Add explicit end-of-data policy (mark-to-market or report as open); never silently discard it. |
-| P1 | Daily trade-count control is approximate. | `RiskManager._daily_limits` compares total deal count to twice the configured trade count; deal records are not equivalent to unique trades and may include unrelated activity. | Count unique strategy positions/orders using magic number, symbol, entry/exit linkage, and server-day boundaries; fail closed if history is incomplete. |
-| P1 | Daily loss guard does not clearly include floating P/L. | The current calculation sums historical deal profit, swap, and commission; open-position floating P/L is not included in that sum. | Define daily equity baseline and include realized plus floating P/L consistently. |
-| P1 | Session logic needs a dedicated timezone test suite. | Silver Bullet uses New York timezone conversion, while other settings retain a static server UTC offset. | Define timestamp source and UTC normalization centrally; test DST transition weeks and broker offset changes. |
-| P1 | News calendar remains manual and is a hard dependency. | `events.txt` must be manually refreshed within 48 hours and contain a future event. | Keep fail-closed behavior; improve parser diagnostics and provenance. Do not imply a live economic-calendar feed exists. |
-| P2 | Strategy contracts are dataclass-based and minimal. | `Signal` contains side, stop, target, optional limit; there is no standardized proposal identity, expiry, evidence, or invalidation payload. | Introduce a typed TradeProposal with a compatibility adapter for existing strategies. |
-| P2 | Data validation does not establish continuity or source metadata. | OHLC integrity is checked, but gaps, broker server timestamp semantics, and data-source identity are not part of the returned contract. | Add data-quality metadata and gap checks without rejecting legitimate market closures. |
-| P2 | Agent performance tracking is absent. | No immutable outcome ledger or confidence calibration by regime/strategy is visible. | Add append-only outcomes first; calculate metrics from recorded evidence, not self-reported agent claims. |
-| P2 | Repository layout remains flat. | Current flat layout is small and tests import top-level modules. | Avoid a disruptive restructure now; introduce packages only when a phase requires them. |
-
-## 5. Specific implementation notes
-
-### Committee
-
-- Role specialization is prompt-based, not separate executable agent modules.
-- The peer-review round is sequential and each agent receives the same first-round peer set; agents do not see other agents' revised opinions until Red Team.
-- The committee's evidence is serialized from supplied dictionaries. There is no independent evidence/provenance object yet.
-- Red Team returns a block flag, but the CTO prompt is still asked to produce a verdict. The orchestrator must enforce the veto independently, not rely solely on model instruction-following.
-
-### Backtesting
-
-- The current engine uses a rolling historical window and higher-timeframe bars whose close time is no later than the decision time.
-- Stop wins same-bar stop/target ambiguity, a conservative convention.
-- Pending limit opportunities are evaluated on the current bar only; this behavior must be documented and tested before changing it.
-- Costs are represented as price-unit spread, slippage, and commission inputs. Broker-specific contract/tick-value conversion is not part of the backtest engine.
-- The current prefix regression test is useful but does not replace a full lookahead/recursive analysis.
-
-### Execution and approvals
-
-- The default configuration is fail-safe and must remain so.
-- The dry-run branch occurs before the kill-switch branch, but it returns a dry-run message and does not call `order_send`; retain an explicit test that dry-run can never send.
-- Non-dry-run execution requires a fresh revalidation and DEMO account check.
-- The Telegram approval payload is single-use and expires. Later work should bind approval to a canonical proposal hash and revalidate all material fields, not merely direction/SL/TP plus current market risk.
-
-## 6. Recommended delivery sequence
-
-### Phase 2A — Contracts and invariant tests (next)
-1. Add typed models for MarketSnapshot, AgentReport, TradeProposal, RiskDecision, SimulationResult, and FinalDecision.
-2. Add schema-version fields and serialization tests.
-3. Add an explicit decision enum: BUY, SELL, WAIT, REJECT.
-4. Enforce Red Team veto and Risk Manager veto in orchestration code, not only in prompts.
-5. Add tests proving no agent can access order execution and dry-run cannot call `mt5.order_send`.
-6. Preserve existing SQLite tables and add additive migrations only.
-
-### Phase 2B — Market scanner and strategy adapter
-1. Extract market feature calculation from `main.py` without changing formulas.
-2. Add multi-timeframe snapshot metadata and data freshness.
-3. Introduce TradeProposal while adapting current `Signal` strategies.
-4. Add Silver Bullet timezone/DST fixtures and strategy-specific regression tests.
-
-### Phase 2C — Backtest correctness before sophistication
-1. Resolve end-of-data open-position reporting.
-2. Add explicit fill model and order lifecycle tests.
-3. Add broker cost model inputs and document price-unit conventions.
-4. Add walk-forward and out-of-sample report.
-5. Only then implement Time Machine and Monte Carlo with sample-size gates and confidence intervals.
-
-### Phase 2D — Risk and monitoring
-1. Replace approximate deal counting with unique position/trade accounting.
-2. Define daily equity baseline and floating-loss treatment.
-3. Add persistent order lifecycle and reconciliation.
-4. Add monitoring and immutable outcome records.
-
-## 7. Safety invariants to preserve
+The required operating defaults remain:
 
 ```yaml
 mode: signal_only
@@ -124,19 +19,86 @@ autonomous_enabled: false
 demo_only: true
 ```
 
-- Do not merge PR #1.
-- Do not change `main`.
-- Do not send real-money orders.
-- Do not enable autonomous trading.
-- Do not claim MT5, Telegram, or Ollama integration has been tested on the user's machine.
-- If account state, market data, approval state, or execution state is uncertain, fail closed.
+## 2. Implemented foundations
 
-## 8. Audit conclusion
+### Decision and data contracts
+- `contracts.py` defines versioned typed contracts for MarketSnapshot, AgentReportContract, TradeProposal, RiskDecision, SimulationResult, and FinalDecision.
+- Validators enforce timezone-aware timestamps, directional SL/TP geometry, expiry ordering, explicit rejection reasons, and no actionable decision after Red Team block or Risk veto.
+- `committee.py` adapts committee output into a validated FinalDecision and TradeProposal; invalid or incomplete price geometry fails closed to WAIT.
+- `main.py` validates the final decision and RiskDecision before continuing. A risk veto cannot be overridden by a committee verdict.
 
-The branch already has a useful safety-oriented foundation: multi-round specialist prompts, closed-candle MT5 data, a code-level risk gate, single-use Telegram approvals, SQLite audit events, and offline tests.
+### Market scanner
+- `scanner.py` owns the extracted `facts` feature calculation and typed MarketSnapshot construction.
+- The feature formulas were moved from `main.py`; current snapshot metadata includes symbol, timestamp, timeframe data, and source description.
+- Per-timeframe freshness timestamps, continuity/gap checks, and robust stale-data policy are not yet complete. Do not describe the scanner as full data-quality validation.
 
-It is **not yet** the full architecture described in the master engineering prompt. The highest-value next step is not a large rewrite or a new execution engine. It is to formalize typed contracts and enforce decision/risk invariants, then improve backtest correctness before adding Monte Carlo complexity.
+### Risk and execution controls
+- `execution.py` remains the sole module that calls `mt5.order_send`.
+- Dry-run and kill-switch regression tests verify that protected paths do not send orders.
+- Daily limits now filter by EA magic number and symbol, include realized plus floating P/L, count unique position IDs rather than deal rows, and fail closed on missing metadata or invalid numeric state.
+- Actual risk cash and percentage are derived from the planned loss returned by `mt5.order_calc_profit`, rather than only a nominal configured risk budget.
+- UTC-midnight day boundaries remain a limitation pending broker-server-day and DST validation; a persistent daily equity baseline is also not yet implemented.
 
-**Audit status:** Phase 1 complete.  
-**Code changes in this audit:** none.  
-**Next implementation milestone:** Phase 2A — typed contracts and invariant tests.
+### Telegram approvals
+- SQLite approval records persist a canonical SHA-256 hash of the complete serialized plan.
+- Telegram callback data carries the hash; the store compares it before consuming the approval.
+- Approval remains single-use and expiry-bound. Hash mismatch is audited and does not consume the pending approval.
+- Existing databases receive an additive `proposal_hash` migration. Legacy pending approvals without a hash fail closed.
+- The callback hash is a truncated 16-hex-character representation (64 bits); before any live-capable mode is considered, increase callback integrity using a compact opaque token or full-length hash stored server-side, and revalidate the material plan against the execution plan immediately before execution.
+
+### Backtest
+- `engine.run(..., include_open=True)` reports a position still open at the end of the data with `status=OPEN`, `closed=None`, and `r=None`.
+- `mark_to_market_R` is an indicative liquidation value and is not treated as realized performance by `metrics()`.
+- `run_backtest.py` enables open-position reporting in its export.
+- The engine remains bar-based. It does not yet model real tick fills, partial exits, broker-specific contract/tick-value conversion, or a full persistent order lifecycle.
+
+## 3. Current CI status and regression
+
+- CI run [#43](https://github.com/Huthayfa-Alomari/ai-gold-desk/actions/runs/51676585895) passed on the earlier contracts/scanner/risk implementation.
+- CI run [#56](https://github.com/Huthayfa-Alomari/ai-gold-desk/actions/runs/51678264116) ran 56 tests: 55 passed, one failed. The failure was a legacy test in `test_phase3.py` calling `Store.decide_approval` without the newly required proposal hash.
+- That legacy test was updated to pass the hash returned by `create_approval`. A follow-up CI run was queued for commit `f8992387097ded18c47b0910384ad4a97500d8ac`; its result must be checked before claiming the branch is green.
+- CI currently uses Windows Python 3.11 and runs `python -m pytest -q`.
+
+## 4. Remaining engineering risks
+
+| Priority | Gap | Required work |
+|---|---|---|
+| P1 | Broker-day alignment and DST | Define broker/server timestamp semantics; test UTC offsets, New York DST transition weeks, and server-day rollovers. |
+| P1 | Data freshness and continuity | Add per-timeframe last-closed-bar timestamps, age thresholds, missing-bar/gap checks, and fail-closed behavior. |
+| P1 | Daily loss baseline | Persist a daily equity baseline with explicit reset/recovery semantics; test restarts and history gaps. |
+| P1 | Backtest realism | Add order lifecycle/fill fixtures, partial exits, tick-aware execution, and broker contract cost conversion. |
+| P1 | Out-of-sample validation | Add walk-forward splits and strict train/test separation before optimization. |
+| P1 | Simulation uncertainty | Add Monte Carlo/Time Machine only after the fill model is stable, with minimum sample gates and confidence intervals. |
+| P2 | Approval token hardening | Replace truncated callback hash as the sole callback binding with an opaque one-time token or stronger full-hash binding; revalidate all material fields before any execution. |
+| P2 | Agent calibration | Record immutable decisions/outcomes and evaluate confidence by strategy and market regime. |
+| P2 | News source | Current `events.txt` remains a manual calendar input, not a live economic-calendar feed. |
+| P2 | Agent implementation | The six specialists remain role prompts in the committee, not six separately deployed autonomous services. |
+
+## 5. Backtest interpretation constraints
+
+- Stop wins same-bar stop/target ambiguity, a conservative convention.
+- Pending limit opportunities are evaluated on the current bar only.
+- Spread, slippage, and commission are currently price-unit inputs.
+- An open position's mark-to-market value is indicative only; realized metrics exclude it.
+- Prefix-based future-leak tests are useful regression checks, not proof of full absence of lookahead bias.
+
+## 6. Delivery order
+
+1. Confirm the follow-up CI run after the legacy approval test fix.
+2. Add tests for hash mismatch, single-use, expiry, legacy database migration, and callback parsing/authorization.
+3. Define broker-day and timezone/DST semantics and add deterministic fixtures.
+4. Add per-timeframe freshness and continuity validation to MarketSnapshot.
+5. Persist and test daily equity baseline and restart behavior.
+6. Improve backtest fill realism, then implement walk-forward/out-of-sample analysis.
+7. Add Time Machine and Monte Carlo only after sample sufficiency and execution semantics are defensible.
+
+## 7. Non-negotiable safety invariants
+
+- Do not merge PR #1 or change `main` without explicit review and prolonged Demo validation.
+- Do not enable autonomous or real-money trading.
+- Do not claim MT5, Telegram, or Ollama has been tested on the user's machine.
+- Keep dry-run, kill switch, and Demo-only protections intact.
+- Unknown account, data, approval, or execution state must fail closed.
+
+**Audit status:** contracts/scanner/risk/backtest/approval foundations implemented; follow-up CI pending at time of update.  
+**Next milestone:** confirm CI, then close timezone/DST and data-freshness gaps before expanding simulation complexity.
