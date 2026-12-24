@@ -26,7 +26,7 @@ finally:
 rows = []
 for name, strategy in STRATEGIES.items():
     trades = run(strategy, entry, higher, spread=spread, slippage=SLIPPAGE,
-                 commission=COMMISSION, offset=cfg.server_utc_offset_hours)
+                 commission=COMMISSION, offset=cfg.server_utc_offset_hours,\n                 include_open=True)
     trades.to_csv(f"trades_{name}.csv", index=False)
     cut = entry.time.iat[int(len(entry) * 0.7)]
     for period, sample in (("first_70%", trades[trades.opened < cut]),
