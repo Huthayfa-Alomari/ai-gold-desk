@@ -27,6 +27,6 @@ def test_facts_are_derived_from_closed_dataframe():
 
 def test_approval_can_only_be_consumed_once(tmp_path):
     store = Store(tmp_path / "approve.db")
-    store.create_approval("sig1", {"direction": "BUY"}, 60)
-    assert store.decide_approval("sig1", "APPROVED", "test") is not None
-    assert store.decide_approval("sig1", "REJECTED", "test") is None
+    proposal_hash = store.create_approval("sig1", {"direction": "BUY"}, 60)
+    assert store.decide_approval("sig1", "APPROVED", "test", proposal_hash) is not None
+    assert store.decide_approval("sig1", "REJECTED", "test", proposal_hash) is None
