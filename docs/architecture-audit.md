@@ -56,7 +56,7 @@ demo_only: true
 
 - CI run [#43](https://github.com/Huthayfa-Alomari/ai-gold-desk/actions/runs/51676585895) passed on the earlier contracts/scanner/risk implementation.
 - CI run [#56](https://github.com/Huthayfa-Alomari/ai-gold-desk/actions/runs/51678264116) ran 56 tests: 55 passed, one failed. The failure was a legacy test in `test_phase3.py` calling `Store.decide_approval` without the newly required proposal hash.
-- That legacy test was updated to pass the hash returned by `create_approval`. A follow-up CI run was queued for commit `f8992387097ded18c47b0910384ad4a97500d8ac`; its result must be checked before claiming the branch is green.
+- That legacy test was updated to pass the approval token returned by `create_approval`. Follow-up CI run [#58](https://github.com/Huthayfa-Alomari/ai-gold-desk/actions/runs/51679777554) passed on commit `f8992387097ded18c47b0910384ad4a97500d8ac`.
 - CI currently uses Windows Python 3.11 and runs `python -m pytest -q`.
 
 ## 4. Remaining engineering risks
@@ -100,5 +100,5 @@ demo_only: true
 - Keep dry-run, kill switch, and Demo-only protections intact.
 - Unknown account, data, approval, or execution state must fail closed.
 
-**Audit status:** contracts/scanner/risk/backtest/approval foundations implemented; follow-up CI pending at time of update.  
+**Audit status:** contracts/scanner/risk/backtest/approval foundations implemented; CI #58 passed on the legacy-test fix. Subsequent 128-bit opaque-token hardening and migration-test commits are newer than that run and still require CI confirmation.  
 **Next milestone:** confirm CI, then close timezone/DST and data-freshness gaps before expanding simulation complexity.
