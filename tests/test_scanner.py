@@ -42,7 +42,7 @@ def test_market_snapshot_contract_serializes_timezone_aware_metadata():
     assert snapshot["symbol"] == "XAUUSD"
     assert snapshot["source"] == "MT5 closed-candle feature scan"
     assert snapshot["timeframes"]["H1"]["trend"]["close"] is not None
-    assert snapshot["as_of"].endswith("+00:00")
+    assert snapshot["as_of"].endswith("Z")
 
 
 def test_market_snapshot_rejects_naive_timestamp():
