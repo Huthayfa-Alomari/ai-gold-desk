@@ -27,17 +27,57 @@ class RiskManager:
         deals = mt5.history_deals_get(start, now)
         if deals is None:
             raise RiskRejected("Daily deal history unavailable; fail-closed")
-        pnl = sum(float(getattr(d, "profit", 0)) + float(getattr(d, "swap", 0))
-                  + float(getattr(d, "commission", 0)) for d in deals)
-        if pnl <= -(float(account.equity) * self.cfg.max_daily_loss_pct / 100):
-            raise RiskRejected(f"Daily loss limit reached ({pnl:.2f})")
         positions = mt5.positions_get(symbol=self.cfg.symbol)
         if positions is None:
             raise RiskRejected("Open positions cannot be verified")
-        if len(positions) >= self.cfg.max_open_positions:
+
+        # Scope limits to this EA and symbol; unrelated/manual trades must not
+        # consume its trade quota or distort its daily P/L calculation.
+        matching_deals = []
+        required_deal_fields = ("magic", "symbol", "position_id", "entry")
+        for deal in deals:
+            if any(not hasattr(deal, field) for field in required_deal_fields):
+                raise RiskRejected("Deal metadata unavailable; fail-closed")
+            if int(deal.magic) == int(self.cfg.magic_number) and deal.symbol == self.cfg.symbol:
+                matching_deals.append(deal)
+
+        realized_pnl = sum(
+            float(getattr(deal, "profit", 0))
+            + float(getattr(deal, "swap", 0))
+            + float(getattr(deal, "commission", 0))
+            for deal in matching_deals
+        )
+        ea_positions = []
+        for position in positions:
+            if not hasattr(position, "magic"):
+                raise RiskRejected("Open position ownership unavailable; fail-closed")
+            if int(position.magic) == int(self.cfg.magic_number):
+                ea_positions.append(position)
+        floating_pnl = sum(
+            float(getattr(position, "profit", 0)) + float(getattr(position, "swap", 0))
+            for position in ea_positions
+        )
+        daily_pnl = realized_pnl + floating_pnl
+        loss_limit = float(account.equity) * self.cfg.max_daily_loss_pct / 100
+        if daily_pnl <= -loss_limit:
+            raise RiskRejected(
+                f"Daily loss limit reached (realized={realized_pnl:.2f}, "
+                f"floating={floating_pnl:.2f}, total={daily_pnl:.2f})"
+            )
+
+        # Count unique positions opened today, not deal rows: partial closes
+        # and commissions create multiple deals for one position.
+        entry_in = getattr(mt5, "DEAL_ENTRY_IN", 0)
+        entry_inout = getattr(mt5, "DEAL_ENTRY_INOUT", 2)
+        opened_position_ids = {
+            int(deal.position_id)
+            for deal in matching_deals
+            if int(deal.position_id) > 0 and deal.entry in {entry_in, entry_inout}
+        }
+        if len(ea_positions) >= self.cfg.max_open_positions:
             raise RiskRejected("Maximum open positions reached")
-        if len(deals) >= self.cfg.max_trades_per_day * 2:
-            raise RiskRejected("Daily trade activity limit reached")
+        if len(opened_position_ids) >= self.cfg.max_trades_per_day:
+            raise RiskRejected("Daily trade limit reached")
 
     @staticmethod
     def _volume_digits(step):
