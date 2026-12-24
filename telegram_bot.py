@@ -32,10 +32,10 @@ class TelegramBot:
     def send_text(self, text):
         self._call("sendMessage", {"chat_id": self.chat_id, "text": text[:3900]})
 
-    def send_approval(self, text, approval_id, proposal_hash):
+    def send_approval(self, text, approval_id, approval_token):
         markup = {"inline_keyboard": [[
-            {"text": "✅ Approve", "callback_data": f"approve|{approval_id}|{proposal_hash}"},
-            {"text": "❌ Reject", "callback_data": f"reject|{approval_id}|{proposal_hash}"},
+            {"text": "✅ Approve", "callback_data": f"approve|{approval_id}|{approval_token}"},
+            {"text": "❌ Reject", "callback_data": f"reject|{approval_id}|{approval_token}"},
         ]]}
         self._call("sendMessage", {"chat_id": self.chat_id, "text": text[:3900], "reply_markup": markup})
 
@@ -65,16 +65,16 @@ class TelegramBot:
                         self._answer(callback_id, "Not authorized")
                         continue
                     try:
-                        action, approval_id, proposal_hash = str(callback.get("data", "")).split("|", 2)
+                        action, approval_id, approval_token = str(callback.get("data", "")).split("|", 2)
                         if (
                             action not in {"approve", "reject"}
                             or len(approval_id) > 32
-                            or len(proposal_hash) != 16
-                            or any(ch not in "0123456789abcdef" for ch in proposal_hash)
+                            or len(approval_token) != 32
+                            or any(ch not in "0123456789abcdef" for ch in approval_token)
                         ):
                             raise ValueError("invalid callback")
                         self._answer(callback_id, "Request received")
-                        handler(action, approval_id, actor_id, proposal_hash)
+                        handler(action, approval_id, actor_id, approval_token)
                     except Exception:
                         self._answer(callback_id, "Invalid or expired request")
             except Exception:
