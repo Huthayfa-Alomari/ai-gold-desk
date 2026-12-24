@@ -1,10 +1,17 @@
-"""Multi-round AI trading committee: specialists analyse, challenge peers and revise."""
+"""Multi-round AI trading committee with typed contracts and hard veto enforcement."""
 from __future__ import annotations
+
 import json
+import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Literal
-from pydantic import BaseModel, Field
+
+from pydantic import BaseModel, Field, ValidationError
+
+from contracts import AgentReportContract, FinalDecision, TradeProposal
 
 Direction = Literal["BUY", "SELL", "NONE"]
+
 
 class AgentReport(BaseModel):
     direction: Direction
@@ -14,6 +21,7 @@ class AgentReport(BaseModel):
     invalidation: str
     risks: list[str] = Field(default_factory=list, max_length=6)
 
+
 class DebateReport(BaseModel):
     direction: Direction
     confidence: int = Field(ge=0, le=100)
@@ -22,11 +30,13 @@ class DebateReport(BaseModel):
     changed_mind: bool
     reason_for_change: str = ""
 
+
 class RedTeamReport(BaseModel):
     should_block: bool
     failure_modes: list[str] = Field(default_factory=list, max_length=8)
     missing_evidence: list[str] = Field(default_factory=list, max_length=6)
     conclusion: str
+
 
 class ChairVerdict(BaseModel):
     direction: Direction
@@ -37,6 +47,7 @@ class ChairVerdict(BaseModel):
     rationale: str
     dissent: str = ""
 
+
 SCHOOLS = {
     "smc_ict": "You are the SMC/ICT specialist. Assess structure, confirmed BOS/CHoCH, liquidity, displacement and unfilled FVG.",
     "fibonacci": "You are the Fibonacci specialist. Assess confirmed impulse legs, 0.618/0.63/0.786/0.99 retracements and extensions. Never invent swings.",
@@ -46,16 +57,13 @@ SCHOOLS = {
     "news_macro": "You are the news/macro specialist. Assess only supplied event, news, USD/yield and risk-sentiment evidence. Never invent headlines.",
 }
 
+
 def _dump(value):
     return value.model_dump() if hasattr(value, "model_dump") else dict(value)
 
 
 def enforce_red_team_veto(verdict: dict, red_team: dict) -> dict:
-    """Return a non-executable verdict whenever Red Team raises a hard block.
-
-    Keep the original chair verdict separately for audit; downstream consumers
-    receive this effective verdict so a blocked BUY/SELL cannot leak onward.
-    """
+    """Make every Red Team hard block non-executable before downstream use."""
     effective = dict(verdict)
     if red_team.get("should_block") is True:
         effective.update({
@@ -71,18 +79,75 @@ def enforce_red_team_veto(verdict: dict, red_team: dict) -> dict:
     return effective
 
 
+def build_final_decision(verdict: dict, red_team: dict, *, ttl_seconds: int = 90) -> dict:
+    """Adapt the legacy chair output into the versioned, validated decision contract.
+
+    Any malformed or incomplete trade proposal is downgraded to WAIT. This
+    function never fabricates missing prices or silently repairs bad geometry.
+    """
+    blocked = red_team.get("should_block") is True
+    if blocked or verdict.get("direction") not in {"BUY", "SELL"}:
+        return FinalDecision(
+            decision="WAIT",
+            confidence=int(verdict.get("confidence", 0)),
+            rationale=verdict.get("rationale", "Committee abstained"),
+            red_team_blocked=blocked,
+            dissent=[verdict["dissent"]] if verdict.get("dissent") else [],
+        ).model_dump(mode="json")
+
+    now = datetime.now(timezone.utc)
+    try:
+        proposal = TradeProposal(
+            proposal_id=uuid.uuid4().hex[:16],
+            symbol="XAUUSD",
+            strategy="multi_agent_committee",
+            direction=verdict["direction"],
+            created_at=now,
+            expires_at=now + timedelta(seconds=ttl_seconds),
+            entry=float(verdict["entry_reference"]),
+            stop_loss=float(verdict["stop_loss"]),
+            take_profit=[float(verdict["take_profit"])],
+        )
+        decision = FinalDecision(
+            decision=verdict["direction"],
+            confidence=int(verdict["confidence"]),
+            rationale=verdict["rationale"],
+            proposal=proposal,
+            red_team_blocked=False,
+            dissent=[verdict["dissent"]] if verdict.get("dissent") else [],
+        )
+        return decision.model_dump(mode="json")
+    except (KeyError, TypeError, ValueError, ValidationError) as exc:
+        return FinalDecision(
+            decision="WAIT",
+            confidence=int(verdict.get("confidence", 0)),
+            rationale=f"Proposal validation failed; fail-closed: {type(exc).__name__}",
+            red_team_blocked=False,
+            dissent=[verdict["dissent"]] if verdict.get("dissent") else [],
+        ).model_dump(mode="json")
+
+
 def run_committee(data: dict, macro: dict, quick_llm, deep_llm) -> dict:
     evidence = json.dumps({"market": data, "macro": macro}, ensure_ascii=False, default=str)
     initial = {}
-    # Round 1: every specialist makes an independent evidence-based assessment.
+    # Round 1: independent specialist assessments, validated against shared contracts.
     for role, mandate in SCHOOLS.items():
         prompt = (f"{mandate}\nAnalyse XAUUSD using ONLY the evidence below. NONE is valid. "
                   "State concrete values in evidence; separate facts from assumptions. Do not propose prices yet.\n"
                   f"EVIDENCE:\n{evidence}")
-        initial[role] = quick_llm.with_structured_output(AgentReport).invoke(prompt)
-    first = {name: _dump(report) for name, report in initial.items()}
+        raw = _dump(quick_llm.with_structured_output(AgentReport).invoke(prompt))
+        initial[role] = AgentReportContract(
+            agent=role,
+            direction=raw["direction"],
+            confidence=raw["confidence"],
+            thesis=raw["thesis"],
+            evidence=raw.get("evidence", []),
+            invalidation=raw.get("invalidation", ""),
+            risks=raw.get("risks", []),
+        ).model_dump(mode="json")
+    first = initial
 
-    # Round 2: each specialist reads all peers, challenges them, and revises its view.
+    # Round 2: every specialist challenges peers and records whether its view changed.
     debated = {}
     for role, mandate in SCHOOLS.items():
         peers = {name: report for name, report in first.items() if name != role}
@@ -116,10 +181,15 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm) -> dict:
     chair_verdict = _dump(deep_llm.with_structured_output(ChairVerdict).invoke(chair_prompt))
     red_report = _dump(red)
     effective_verdict = enforce_red_team_veto(chair_verdict, red_report)
+    final_decision = build_final_decision(
+        effective_verdict, red_report,
+        ttl_seconds=int(data.get("approval_ttl_seconds", 90)),
+    )
     return {
         "initial": first,
         "debate": second,
         "red_team": red_report,
         "chair_verdict": chair_verdict,
         "verdict": effective_verdict,
+        "final_decision": final_decision,
     }
