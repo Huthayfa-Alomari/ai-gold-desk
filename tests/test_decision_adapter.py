@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from pydantic import ValidationError
 
 from committee import build_final_decision
-from contracts import FinalDecision
+from contracts import FinalDecision, validate_proposal_plan_binding
 
 
 def chair(**overrides):
@@ -74,3 +74,61 @@ def test_none_direction_maps_to_wait():
 
     assert decision.decision == "WAIT"
     assert decision.proposal is None
+
+
+
+def test_execution_plan_must_match_approved_proposal():
+    decision = FinalDecision.model_validate(
+        build_final_decision(chair(), {"should_block": False})
+    )
+    plan = {
+        "symbol": "XAUUSD",
+        "direction": "BUY",
+        "entry_reference": 2501.0,
+        "stop_loss": 2490.0,
+        "take_profit": 2520.0,
+        "atr": 10.0,
+    }
+    validate_proposal_plan_binding(
+        decision.proposal, plan, max_entry_drift_atr=0.25
+    )
+
+
+def test_execution_plan_rejects_material_proposal_mismatch():
+    import pytest
+
+    decision = FinalDecision.model_validate(
+        build_final_decision(chair(), {"should_block": False})
+    )
+    plan = {
+        "symbol": "XAUUSD",
+        "direction": "BUY",
+        "entry_reference": 2501.0,
+        "stop_loss": 2480.0,
+        "take_profit": 2520.0,
+        "atr": 10.0,
+    }
+    with pytest.raises(ValueError, match="stop_loss differs"):
+        validate_proposal_plan_binding(
+            decision.proposal, plan, max_entry_drift_atr=0.25
+        )
+
+
+def test_execution_plan_rejects_entry_drift_from_proposal():
+    import pytest
+
+    decision = FinalDecision.model_validate(
+        build_final_decision(chair(), {"should_block": False})
+    )
+    plan = {
+        "symbol": "XAUUSD",
+        "direction": "BUY",
+        "entry_reference": 2504.0,
+        "stop_loss": 2490.0,
+        "take_profit": 2520.0,
+        "atr": 10.0,
+    }
+    with pytest.raises(ValueError, match="too far"):
+        validate_proposal_plan_binding(
+            decision.proposal, plan, max_entry_drift_atr=0.25
+        )
