@@ -44,7 +44,7 @@ demo_only: true
 - Telegram callback data carries the hash; the store compares it before consuming the approval.
 - Approval remains single-use and expiry-bound. Hash mismatch is audited and does not consume the pending approval.
 - Existing databases receive an additive `proposal_hash` migration. Legacy pending approvals without a hash fail closed.
-- The callback hash is a truncated 16-hex-character representation (64 bits); before any live-capable mode is considered, increase callback integrity using a compact opaque token or full-length hash stored server-side, and revalidate the material plan against the execution plan immediately before execution.
+- The callback token is 32 hexadecimal characters (128 random bits), while the full proposal hash remains server-side. The material plan must still be revalidated against the execution plan immediately before any execution.
 
 ### Backtest
 - `engine.run(..., include_open=True)` reports a position still open at the end of the data with `status=OPEN`, `closed=None`, and `r=None`.
@@ -85,7 +85,7 @@ demo_only: true
 ## 6. Delivery order
 
 1. Confirm the follow-up CI run after the legacy approval test fix.
-2. Add tests for hash mismatch, single-use, expiry, legacy database migration, and callback parsing/authorization.
+2. Add tests for token mismatch, single-use, expiry, legacy database migration, and callback parsing/authorization.
 3. Define broker-day and timezone/DST semantics and add deterministic fixtures.
 4. Add per-timeframe freshness and continuity validation to MarketSnapshot.
 5. Persist and test daily equity baseline and restart behavior.
