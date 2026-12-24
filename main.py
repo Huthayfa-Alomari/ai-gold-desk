@@ -107,9 +107,9 @@ def committee_summary(result: dict) -> str:
     )
 
 
-def _telegram_callback(action: str, approval_id: str, actor: str) -> None:
+def _telegram_callback(action: str, approval_id: str, actor: str, proposal_hash: str) -> None:
     decision = "APPROVED" if action == "approve" else "REJECTED"
-    saved = STORE.decide_approval(approval_id, decision, actor)
+    saved = STORE.decide_approval(approval_id, decision, actor, proposal_hash)
     if saved is None:
         TELEGRAM.send_text(f"الطلب {approval_id} منتهي أو سبق استخدامه. لن يتم تنفيذ أي أمر.")
         return
@@ -250,11 +250,12 @@ def meeting() -> bool:
         if STORE.pending_count() >= CFG.max_open_positions:
             TELEGRAM.send_text(text + "\nلم تُرسل أزرار موافقة: يوجد طلب معلق.")
             return True
-        STORE.create_approval(signal_id, plan, CFG.approval_ttl_seconds)
+        proposal_hash = STORE.create_approval(signal_id, plan, CFG.approval_ttl_seconds)
         try:
             TELEGRAM.send_approval(
                 text + f"\n\nتنتهي الموافقة خلال {CFG.approval_ttl_seconds} ثانية. سيعاد فحص السعر والمخاطر.",
                 signal_id,
+                proposal_hash,
             )
         except Exception as exc:
             STORE.append_event("telegram_approval_send_failed",
