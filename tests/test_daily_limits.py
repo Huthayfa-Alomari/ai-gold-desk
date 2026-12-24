@@ -112,3 +112,15 @@ def test_missing_deal_metadata_fails_closed(monkeypatch):
 
     with pytest.raises(RiskRejected, match="Deal metadata"):
         manager()._daily_limits(SimpleNamespace(equity=10_000.0))
+
+
+
+def test_non_finite_daily_pnl_fails_closed(monkeypatch):
+    fake = FakeMT5(
+        deals=[deal(100, entry=FakeMT5.DEAL_ENTRY_IN, profit=float("nan"))],
+        positions=[],
+    )
+    monkeypatch.setattr(execution, "mt5", fake)
+
+    with pytest.raises(RiskRejected, match="invalid"):
+        manager()._daily_limits(SimpleNamespace(equity=10_000.0))
