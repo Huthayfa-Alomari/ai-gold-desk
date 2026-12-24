@@ -49,6 +49,28 @@ SCHOOLS = {
 def _dump(value):
     return value.model_dump() if hasattr(value, "model_dump") else dict(value)
 
+
+def enforce_red_team_veto(verdict: dict, red_team: dict) -> dict:
+    """Return a non-executable verdict whenever Red Team raises a hard block.
+
+    Keep the original chair verdict separately for audit; downstream consumers
+    receive this effective verdict so a blocked BUY/SELL cannot leak onward.
+    """
+    effective = dict(verdict)
+    if red_team.get("should_block") is True:
+        effective.update({
+            "direction": "NONE",
+            "entry_reference": 0,
+            "stop_loss": 0,
+            "take_profit": 0,
+            "rationale": (
+                f"RED TEAM VETO: {red_team.get('conclusion', 'Material risk identified')}. "
+                f"Original chair rationale: {verdict.get('rationale', '')}"
+            ),
+        })
+    return effective
+
+
 def run_committee(data: dict, macro: dict, quick_llm, deep_llm) -> dict:
     evidence = json.dumps({"market": data, "macro": macro}, ensure_ascii=False, default=str)
     initial = {}
@@ -60,7 +82,7 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm) -> dict:
         initial[role] = quick_llm.with_structured_output(AgentReport).invoke(prompt)
     first = {name: _dump(report) for name, report in initial.items()}
 
-    # Round 2: each specialist reads all peers, challenges them, and may change its view.
+    # Round 2: each specialist reads all peers, challenges them, and revises its view.
     debated = {}
     for role, mandate in SCHOOLS.items():
         peers = {name: report for name, report in first.items() if name != role}
@@ -91,5 +113,13 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm) -> dict:
                     f"DEBATE ROUND: {json.dumps(second, ensure_ascii=False)}\n"
                     f"RED TEAM: {json.dumps(_dump(red), ensure_ascii=False)}\n"
                     f"EVIDENCE: {evidence}")
-    verdict = deep_llm.with_structured_output(ChairVerdict).invoke(chair_prompt)
-    return {"initial": first, "debate": second, "red_team": _dump(red), "verdict": _dump(verdict)}
+    chair_verdict = _dump(deep_llm.with_structured_output(ChairVerdict).invoke(chair_prompt))
+    red_report = _dump(red)
+    effective_verdict = enforce_red_team_veto(chair_verdict, red_report)
+    return {
+        "initial": first,
+        "debate": second,
+        "red_team": red_report,
+        "chair_verdict": chair_verdict,
+        "verdict": effective_verdict,
+    }
