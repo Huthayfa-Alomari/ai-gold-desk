@@ -130,9 +130,12 @@ class RiskManager:
         actual_loss = mt5.order_calc_profit(order_type, self.cfg.symbol, volume, entry, sl)
         if actual_loss is None or abs(float(actual_loss)) > budget * 1.005:
             raise RiskRejected("Volume exceeds cash risk budget")
+        actual_risk_cash = abs(float(actual_loss))
+        actual_risk_pct = actual_risk_cash / float(account.equity) * 100
         return {"symbol": self.cfg.symbol, "direction": side, "entry_reference": entry,
                 "stop_loss": sl, "take_profit": tp, "volume": volume, "atr": float(atr),
                 "spread_points": float(spread), "rr": float(rr),
+                "risk_cash": actual_risk_cash, "risk_pct": actual_risk_pct,
                 "equity_snapshot": float(account.equity), "created_at": time.time()}
 
     def revalidate(self, plan):
