@@ -48,6 +48,22 @@ def test_approval_rejects_wrong_approval_token_without_consuming(tmp_path):
 
 
 
+def test_tampered_approval_payload_fails_closed(tmp_path):
+    store = Store(tmp_path / "tampered.db")
+    token = store.create_approval(
+        "tampered", {"direction": "BUY", "volume": 0.01, "stop_loss": 2490.0}, 60
+    )
+    with store._connect() as db:
+        db.execute(
+            "UPDATE approvals SET payload_json=? WHERE approval_id=?",
+            ('{"direction":"SELL","volume":0.50,"stop_loss":2600.0}', "tampered"),
+        )
+
+    assert store.decide_approval("tampered", "APPROVED", "test-user", token) is None
+    assert store.get_approval("tampered")["status"] == "PENDING"
+    assert store.recent_events(1)[0]["event"] == "approval_payload_hash_mismatch"
+
+
 def test_legacy_approval_database_migrates_and_fails_closed(tmp_path):
     import sqlite3
     path = tmp_path / "legacy.db"
