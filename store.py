@@ -95,7 +95,8 @@ class Store:
         if decision not in {"APPROVED", "REJECTED"}:
             raise ValueError("Invalid approval decision")
         now = time.time()
-        hash_mismatch = False
+        token_mismatch = False
+        payload_mismatch = False
         result = None
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -104,26 +105,38 @@ class Store:
                 return None
             stored_token = str(row["approval_token"] or "")
             if not stored_token or not hmac.compare_digest(stored_token, expected_token):
-                hash_mismatch = True
-            elif float(row["expires_at"]) <= now:
-                db.execute("UPDATE approvals SET status='EXPIRED', decided_at=? WHERE approval_id=?",
-                           (now, approval_id))
+                token_mismatch = True
             else:
-                cur = db.execute(
-                    "UPDATE approvals SET status=?, decided_by=?, decided_at=? "
-                    "WHERE approval_id=? AND status='PENDING' AND expires_at>?",
-                    (decision, actor, now, approval_id, now),
-                )
-                if cur.rowcount != 1:
-                    return None
-                saved = db.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
-                result = dict(saved)
-        if hash_mismatch:
+                try:
+                    payload = json.loads(row["payload_json"])
+                    actual_hash = self._proposal_hash(payload) if isinstance(payload, dict) else ""
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    actual_hash = ""
+                stored_hash = str(row["proposal_hash"] or "")
+                if not stored_hash or not hmac.compare_digest(stored_hash, actual_hash):
+                    payload_mismatch = True
+                elif float(row["expires_at"]) <= now:
+                    db.execute("UPDATE approvals SET status='EXPIRED', decided_at=? WHERE approval_id=?",
+                               (now, approval_id))
+                else:
+                    cur = db.execute(
+                        "UPDATE approvals SET status=?, decided_by=?, decided_at=? "
+                        "WHERE approval_id=? AND status='PENDING' AND expires_at>?",
+                        (decision, actor, now, approval_id, now),
+                    )
+                    if cur.rowcount != 1:
+                        return None
+                    saved = db.execute("SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
+                    result = dict(saved)
+                    result["payload"] = payload
+        if token_mismatch:
             self.append_event("approval_token_mismatch", {"approval_id": approval_id})
+            return None
+        if payload_mismatch:
+            self.append_event("approval_payload_hash_mismatch", {"approval_id": approval_id})
             return None
         if result is None:
             return None
-        result["payload"] = json.loads(result.pop("payload_json"))
         self.append_event("approval_" + decision.lower(), {"approval_id": approval_id,
                                                            "actor": actor,
                                                            "proposal_hash": result["proposal_hash"][:16]})
