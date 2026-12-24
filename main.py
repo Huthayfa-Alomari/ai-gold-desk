@@ -138,6 +138,9 @@ def llm_clients():
 
 def committee_summary(result: dict) -> str:
     verdict, first, revised = result["verdict"], result["initial"], result["debate"]
+    final = result.get("final_decision") or {}
+    direction = final.get("decision", verdict["direction"])
+    rationale = final.get("rationale", verdict["rationale"])
     lines = [
         f"{role}: {first[role]['direction']}({first[role]['confidence']}%) → "
         f"{revised[role]['direction']}({revised[role]['confidence']}%)"
@@ -148,8 +151,8 @@ def committee_summary(result: dict) -> str:
         f"لجنة الذهب — {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC\n"
         + "\n".join(lines)
         + f"\nRed Team block: {red['should_block']}\n"
-        + f"الخلاصة: {verdict['direction']} | ثقة {verdict['confidence']}%\n"
-        + verdict["rationale"][:1200]
+        + f"الخلاصة: {direction} | ثقة {verdict['confidence']}%\n"
+        + rationale[:1200]
         + (f"\nاعتراضات: {verdict['dissent'][:600]}" if verdict.get("dissent") else "")
     )
 
