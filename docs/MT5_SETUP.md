@@ -17,3 +17,21 @@
 UTC offset (commonly +2 or +3). It converts bar timestamps to UTC and anchors
 the daily counters at broker midnight. If unsure, compare a candle's time in
 the terminal with UTC.
+
+## Broker calendar assumptions (D1/W1 gap validation)
+
+There is no universal XAUUSD exchange calendar, so the data validator uses an
+explicit closure model: weekends (server Saturday/Sunday) plus holidays you
+configure. In `settings.yaml`:
+
+- `calendar_holidays` — list of broker-closed SERVER dates (`YYYY-MM-DD`)
+  that are not weekends (e.g. Christmas, New Year). A D1 gap over a weekday
+  that is not in this list fails closed (NO TRADE) until you classify it.
+- `server_observes_dst` — set `true` ONLY if your broker's server clock
+  shifts with DST (EET-style brokers). It permits the ±1-hour day/week
+  spacing shift; with the default `false`, D1/W1 spacings must be exact.
+
+How to find a holiday: when the desk reports
+`unexplained non-trading server weekday(s) ...`, compare the reported dates
+with your broker's market calendar and add them to `calendar_holidays`.
+Never add dates that actually traded — the validator must stay strict.

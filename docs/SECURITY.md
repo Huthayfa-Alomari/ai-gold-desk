@@ -29,7 +29,25 @@ or remote command.
 
 Approvals are bound to the SHA-256 hash of the canonical serialized plan,
 carry a 128-bit one-time token, expire, and are consumed inside a SQLite
-immediate transaction. Hash or token mismatch is audited and fails closed.
+immediate transaction (concurrent consumers race to a single winner). Hash
+or token mismatch is audited and fails closed.
+
+Telegram callback authorization is layered and fail-closed: chat id, user id
+(explicit allow-list or private-chat owner fallback), callback-data format,
+then the store-level token/hash/expiry/single-use checks, then execution-time
+revalidation. Rejected or invalid callbacks emit audit events
+(`telegram_callback_rejected` / `telegram_callback_invalid`) that contain
+identity fields only — never tokens.
+
+## Account-scoped risk state
+
+The daily equity baseline and the equity high-water mark are keyed by a
+validated account identity (broker server + login + currency + trade mode;
+no secrets). Switching accounts on a shared database can never import another
+account's baseline or peak. Legacy rows without identifiable ownership are
+preserved on disk but never trusted: a fresh account-scoped baseline is
+established on first use, and the deal-based conservative loss signal still
+covers the same broker day.
 
 ## Secret handling
 
