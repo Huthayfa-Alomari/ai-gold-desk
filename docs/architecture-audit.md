@@ -1,6 +1,6 @@
 # AI Gold Desk — Architecture Audit
 
-**Audit date:** 2026-12-25 (refreshed: account isolation, D1/W1 calendar validation, callback authorization)
+**Audit date:** 2026-12-25 (refreshed: account isolation, D1/W1 calendar validation, callback authorization, account identity collision resistance)
 **Audited branch:** `feat/three-operating-modes`
 **Audited commit:** `4d59dad82692c2732e84a4e3e1b8f961f31a2edb` (pre-fix baseline; the fixes land as new commits on the same branch)
 **Current code line:** timezone engine, market-data integrity with D1/W1 session rules, account-scoped risk persistence, feature engine, strategy framework, eight-specialist committee with research evidence, managed backtest lifecycle, research stack (walk-forward / Monte Carlo / Time Machine / calibration), LLM router, calendar providers, dashboard, messages, orchestrator integration
@@ -41,6 +41,12 @@ demo_only: true
 - **Concurrency:** baseline creation and peak updates run inside `BEGIN IMMEDIATE` transactions, so concurrent creators converge on one row; corrupted stored records raise instead of being silently replaced.
 - Verified by regression tests: account A↔B switching on one database (A: 10k baseline / 11k peak; B: 5k/5k — no inheritance, A restores exactly), same login on different servers, restarts, concurrent creation, legacy migration, corrupted records, drawdown non-inheritance across switches.
 
+### Account identity collision resistance (P1 defect found this cycle — closed)
+- **Defect found:** the v2 `account_key` used lossy sanitization (`[^A-Za-z0-9._-]` → `_`) with 64-character truncation, so DISTINCT accounts could hash to the SAME key: `"Broker A"` ≡ `"Broker_A"`; server names sharing their first 64 characters; different Unicode server names after non-ASCII erasure. Two colliding accounts would silently share a daily baseline and drawdown peak (the exact account-isolation breach the v2 migration was meant to close).
+- **Fix:** `account_key` = `acct_v2_` + full SHA-256 hex over a canonical JSON payload of exactly `broker_server`/`login`/`currency`/`trade_mode`. No sanitization, no truncation, no secrets in the digest. Normalization is minimal and total (Unicode NFC + trim): canonically equivalent names hash identically, genuinely distinct values never merge. Domain-separated (`ai-gold-desk/account-identity/v2`) so a format bump re-hashes every identity. `hashlib` only — stable across restarts, processes and PYTHONHASHSEED (subprocess test under three seeds). Account-wide scope preserved: symbol/magic are deliberately NOT in the key.
+- **Migration semantics:** legacy-format key rows are never mapped/renamed/read by the new key; the changed identity format REQUIRES a fresh account-scoped baseline and peak from current equity; old rows are preserved verbatim for audit; ownership attaches only by exact account_id match, so unprovable ownership fails closed by reading nothing.
+- Verified by 13 new regressions: space-vs-underscore servers (both key-level AND end-to-end risk-state isolation of the exact colliding pair), 64-char shared prefixes, Unicode names, same login on different servers, currency/trade-mode distinctions, identical-metadata stability across construction paths, cross-process stability, symbol/magic exclusion, invalid-field fail-closed, and no-inheritance of legacy-key state.
+
 ### Market scanner and features (previously partial — expanded)
 - `scanner.py` feature formulas plus `features.py`: fractal swings, BOS/CHoCH, HH/HL/LH/LL, equal levels, liquidity sweeps, FVG zones with fill status, order blocks with mitigation, premium/discount, session statistics (PDH/PDL/PWH/PWL/Asia/London/NY), RSI/ATR-regime/momentum indicators, fib golden-pocket features. Session features are bucketed by the DST-correct NY day.
 
@@ -72,7 +78,7 @@ demo_only: true
 
 ## 3. Current CI status and regression
 
-- The suite grew from 61 tests (start of this work line) to **165 offline tests**, then to **207** with the account-isolation, D1/W1 continuity and callback-authorization regressions; all passing locally on Python 3.12 before each push; CI runs them on Windows Python 3.11.
+- The suite grew from 61 tests (start of this work line) to **165 offline tests**, then to **207** with the account-isolation, D1/W1 continuity and callback-authorization regressions, and now to **220** with the account-identity-collision regressions; all passing locally on Python 3.12 before each push; CI runs them on Windows Python 3.11.
 - GitHub Actions Run #99 was the last known successful run for the pre-fix commit `4d59dad`; the fix commits trigger fresh runs that must be green on the exact pushed head before this audit is considered current (status re-verified after the final push).
 - Push-corruption incidents (an approval UPDATE SQL typo; a veto-quality parameter name) were caught by re-running the suite on the pushed tree, fixed immediately (`a4a41fc`, `6f593f9`), and remain covered by regression tests. This cycle added one more incident (INSERT placeholder count) caught by blob-SHA comparison and fixed the same way.
 - One wall-clock-dependent test (midweek gap) was made deterministic with fixed timestamps and an explicit `now_ts`; the D1/W1 suites use fixed 2026 fixtures throughout.
@@ -110,7 +116,8 @@ Previously open P1 items (broker-day alignment and DST, data freshness and conti
 7. ~~Time Machine and Monte Carlo with sample sufficiency~~ done (`time_machine.py`, `montecarlo.py`).
 8. ~~Documentation suite, dashboard, router and calendar providers~~ done.
 9. ~~Account isolation, D1/W1 session rules, callback authorization audit~~ done (this cycle; 42 new regression tests).
-10. Next: demo forward testing per [DEMO_MANUAL.md](DEMO_MANUAL.md) in the user's environment; only then consider (still manually, still demo-only) any execution mode beyond signal_only.
+10. ~~Account identity collision resistance~~ done (this cycle; SHA-256 canonical identity key, 13 new regression tests).
+11. Next: demo forward testing per [DEMO_MANUAL.md](DEMO_MANUAL.md) in the user's environment; only then consider (still manually, still demo-only) any execution mode beyond signal_only.
 
 ## 7. Non-negotiable safety invariants
 
@@ -120,4 +127,4 @@ Previously open P1 items (broker-day alignment and DST, data freshness and conti
 - Keep dry-run, kill switch, and Demo-only protections intact.
 - Unknown account, data, approval, or execution state must fail closed.
 
-**Audit status:** the foundations listed in section 2 are implemented with offline regression coverage (207 tests, including the 42 account-isolation / D1-W1 / callback-authorization regressions of this cycle); CI must be green on the exact pushed head of this audit's code line — verified after the final push. Environment-level verification (Windows, MT5, Telegram, Ollama, demo execution) remains the user's next milestone.
+**Audit status:** the foundations listed in section 2 are implemented with offline regression coverage (220 tests, including the 42 account-isolation / D1-W1 / callback-authorization regressions and the 13 account-identity-collision regressions of this cycle); CI must be green on the exact pushed head of this audit's code line — verified after the final push. Environment-level verification (Windows, MT5, Telegram, Ollama, demo execution) remains the user's next milestone.

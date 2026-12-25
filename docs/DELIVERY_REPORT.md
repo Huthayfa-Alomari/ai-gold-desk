@@ -2,9 +2,9 @@
 
 **Branch:** `feat/three-operating-modes`
 **PR:** [#1](https://github.com/Huthayfa-Alomari/ai-gold-desk/pull/1) — open, draft, not merged
-**Date:** 2026-12-25 (refreshed: account isolation, D1/W1 continuity, callback authorization)
+**Date:** 2026-12-25 (refreshed: account isolation, D1/W1 continuity, callback authorization, account identity collision resistance)
 **Pre-fix baseline commit:** `4d59dad82692c2732e84a4e3e1b8f961f31a2edb` (CI Run #99, success)
-**Sandbox validation:** 207 tests passing offline on Python 3.12 (165 pre-fix + 42 new regressions) before every push; CI runs the same suite on Windows Python 3.11.
+**Sandbox validation:** 220 tests passing offline on Python 3.12 (207 pre-fix + 13 new account-key regressions) before every push; CI runs the same suite on Windows Python 3.11.
 **Scope disclaimer:** this is repository/code engineering with offline test evidence only. No connection was made to the user's MT5 terminal, Telegram bot, Ollama instance, or any broker. No order was ever sent. Live/real-money trading was neither enabled nor tested.
 
 ## 1. Executive summary
@@ -62,13 +62,28 @@ All safety defaults remain: `signal_only`, `dry_run=true`, `kill_switch=true`, `
 **Defect found:** `daily_baseline` was keyed by broker day only and the equity peak was one global row — a shared SQLite database mixed the daily baseline and high-water mark between MT5 accounts (account switching could import or reset another account's risk state).
 
 **Fix:**
-- Typed `AccountIdentity` contract (broker server + login + currency + trade mode; no secrets; placeholder values rejected) with a stable readable `account_key`.
+- Typed `AccountIdentity` contract (broker server + login + currency + trade mode; no secrets; placeholder values rejected) with a stable `account_key`.
 - Schema v2 (additive): `daily_baseline_v2(account_id, day)` and `equity_state_v2(account_id, key)`; `PRAGMA user_version` stamping; migration is transactional (DDL + stamp in one SQLite transaction), restart-safe and idempotent.
 - Legacy v1 rows have no identifiable ownership: preserved untouched, never imported, never trusted. A fresh account-scoped baseline is established on first use; the deal-based conservative loss signal still covers the same broker day, so no intraday loss is masked.
 - RiskManager validates the connected account identity before reading/writing risk state; missing login/server/currency or invalid trade mode fails closed.
 - Baseline creation and peak updates run inside `BEGIN IMMEDIATE` transactions (concurrent creators converge on one row); corrupted stored records raise instead of being silently replaced.
 
 Verified: A (10k baseline / 11k peak) → B (5k/5k) → A restores exactly, on ONE database; same login on different servers isolated; different currency isolated; drawdown veto not inherited across switches and persisting after reconnect; restarts; concurrent creation; corrupted records; legacy migration.
+
+### 7.2 Account identity collision resistance (P1 fix, this cycle)
+
+**Defect found:** the v2 `account_key` was built by lossy sanitization (`[^A-Za-z0-9._-] → "_"`) with 64-character truncation. Distinct accounts collided: `"Broker A"` and `"Broker_A"` produced the SAME key (risk-state sharing between unrelated accounts); server names sharing their first 64 characters collided; different Unicode server names collapsed onto one key because non-ASCII characters were erased.
+
+**Fix (fail-closed, no lossy identity):**
+- `AccountIdentity.account_key` is now `acct_v2_` + the full SHA-256 hex digest of a canonical JSON payload containing exactly `broker_server`, `login`, `currency`, `trade_mode` — no sanitization, no truncation, no secrets in the digest.
+- Normalization is minimal and total: Unicode NFC + whitespace trim (canonically equivalent names hash identically; genuinely distinct values never merge). Case and internal spacing are preserved.
+- Domain separation: the digest hashes `"ai-gold-desk/account-identity/v2" + canonical JSON`, so the key cannot be confused with any other SHA-256 usage and a future format change re-hashes every identity.
+- Stability: `hashlib` only (never process-randomized `hash()`), so keys are identical across restarts, Python processes and PYTHONHASHSEED values (proven by a subprocess test under three seeds).
+- Account-wide scope preserved: `symbol` and `magic_number` are NOT part of the key (baseline/peak stay account-wide by design).
+
+Migration semantics (schema v2 review before the format change): rows written under legacy-format keys are never mapped, never renamed, never read by the new-format key — the new identity requires a FRESH account-scoped baseline and peak from current equity; legacy rows remain untouched on disk for audit. Ownership is only ever established by an exact account_id match, so a migration that cannot prove ownership fails closed by not reading anything.
+
+Verified (13 new regressions in `tests/test_account_isolation.py` + rewired seeding in `tests/test_risk_baseline.py`): `Broker A` vs `Broker_A` distinct keys AND end-to-end isolated baseline/peak on one database; 64-character shared-prefix servers distinct; five Unicode server names distinct; same login on different servers distinct; currency and trade-mode distinctions; identical metadata identical key across construction paths; cross-process/PYTHONHASHSEED stability; symbol/magic excluded; invalid fields fail closed; legacy-key state not inherited (fresh baselines, old rows preserved verbatim).
 
 ## 8. Approval security (hardened, regression-covered)
 
@@ -104,7 +119,7 @@ All with minimum-sample gates so no statistic is published on thin evidence (`te
 
 ## 14. Test and CI evidence
 
-- Offline suite: **207 tests**, all passing locally before every push (Python 3.12, pandas 2.2, pydantic 2.12) — 165 pre-fix + 42 new regressions (account isolation 15, D1/W1 continuity 18, Telegram authorization 8, concurrent approval 1).
+- Offline suite: **220 tests**, all passing locally before every push (Python 3.12, pandas 2.2, pydantic 2.12) — 207 pre-fix + 13 new account-identity-collision regressions (account isolation 28 total, D1/W1 continuity 18, Telegram authorization 8, concurrent approval 1).
 - CI: `.github/workflows/tests.yml` runs `python -m pytest -q` on `windows-latest` Python 3.11 for every push to the branch and every PR. Run #99 was the last known success for the pre-fix commit `4d59dad`; the fix commits trigger fresh runs verified against the exact pushed head.
 - Push-corruption incidents during THIS cycle: one commit transcribed the approvals INSERT with four placeholders against seven bound parameters; caught by blob-SHA comparison of the pushed tree against the local suite tree and fixed immediately. Earlier-cycle incidents remain documented (`a4a41fc`, `6f593f9`).
 
@@ -113,10 +128,11 @@ All with minimum-sample gates so no statistic is published on thin evidence (`te
 | Defect | Severity | Fix | Evidence |
 |---|---|---|---|
 | Daily baseline / equity peak not isolated per MT5 account | P1 — capital protection | `AccountIdentity` contract + account-scoped v2 tables + identity-validated RiskManager + fail-closed migration | `tests/test_account_isolation.py` (15 tests) |
+| Account key collisions from lossy sanitization/truncation ("Broker A" ≡ "Broker_A", shared 64-char prefixes, Unicode erasure) | P1 — capital protection | SHA-256 over canonical identity payload (server+login+currency+trade_mode), NFC normalization, domain separation, fresh baselines on format change with legacy rows preserved | `tests/test_account_isolation.py` (13 new collision regressions) |
 | D1/W1 continuity accepted any multiple-of-timeframe gap | P1 — data integrity | Session-rule validation (weekend + configured holidays), broker-offset grids, DST flags, holiday-aware freshness | `tests/test_d1_w1_continuity.py` (18 tests) |
 | Unauthorized/invalid Telegram callbacks not audited; authorization hard to test | P2 — security audit | Pure authorization decision + audit sink (no tokens in payloads) | `tests/test_telegram_authorization.py` (8 tests) + concurrent-race test |
 
-Status classifications: **VERIFIED** — the three defect fixes above with offline regression evidence and CI on the pushed head; **IMPLEMENTED** — everything in sections 3–13 (code + offline tests, no runtime evidence against a live broker); **NOT VERIFIED** — MT5 terminal behaviour (timestamp conventions, symbol specifics, demo orders), Telegram delivery in the user's environment, Ollama/OpenAI providers, demo forward-execution; **BLOCKED** — live/real-money trading and autonomous execution (out of scope by the non-negotiable defaults).
+Status classifications: **VERIFIED** — the four defect fixes above with offline regression evidence and CI on the pushed head; **IMPLEMENTED** — everything in sections 3–13 (code + offline tests, no runtime evidence against a live broker); **NOT VERIFIED** — MT5 terminal behaviour (timestamp conventions, symbol specifics, demo orders), Telegram delivery in the user's environment, Ollama/OpenAI providers, demo forward-execution; **BLOCKED** — live/real-money trading and autonomous execution (out of scope by the non-negotiable defaults).
 
 ## Deliverable inventory
 
