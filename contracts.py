@@ -5,11 +5,13 @@ individual components are migrated to these contracts.
 """
 from __future__ import annotations
 
-import re
+import hashlib
+import json
+import unicodedata
 from datetime import datetime, timezone
 from enum import Enum
 from math import isclose, isfinite
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -71,13 +73,47 @@ class AccountIdentity(ContractModel):
             trade_mode=int(account.trade_mode),
         )
 
+    #: Domain-separation tag baked into every account key digest. Bumping the
+    #: version deliberately re-hashes every account identity: no legacy state
+    #: may silently carry over to the new keys (fail-closed migration).
+    ACCOUNT_KEY_DOMAIN: ClassVar[str] = "ai-gold-desk/account-identity/v2"
+
     @property
     def account_key(self) -> str:
-        """Readable, SQL/filesystem-safe stable key (never contains secrets)."""
-        def sanitize(text: str) -> str:
-            return re.sub(r"[^A-Za-z0-9._-]", "_", text)[:64]
-        return (f"{sanitize(self.broker_server)}__{self.login}__"
-                f"{sanitize(self.currency)}__t{self.trade_mode}")
+        """Collision-resistant deterministic key for account-scoped risk state.
+
+        The key is ``acct_v2_`` plus the SHA-256 hex digest of a canonical JSON
+        payload containing exactly the four identity fields (broker_server,
+        login, currency, trade_mode) -- no secrets, no sanitization, no
+        truncation. Normalization is deliberately minimal (Unicode NFC plus
+        whitespace trimming) so that canonically equivalent server names hash
+        identically while genuinely distinct values -- ``Broker A`` vs
+        ``Broker_A``, server names sharing a long prefix, different Unicode
+        names -- never collide. Case and internal spacing are preserved.
+
+        The digest is produced by hashlib alone (never the process-randomized
+        ``hash()``), so the key is stable across restarts, Python processes
+        and PYTHONHASHSEED values. Invalid or empty fields fail closed here
+        as well as at model validation time.
+        """
+        fields = {
+            "broker_server": unicodedata.normalize("NFC", self.broker_server).strip(),
+            "login": int(self.login),
+            "currency": unicodedata.normalize("NFC", self.currency).strip(),
+            "trade_mode": int(self.trade_mode),
+        }
+        missing = [name for name, value in fields.items()
+                   if isinstance(value, str) and not value]
+        if missing:
+            raise ValueError(f"account identity fields are missing: {missing}")
+        canonical = json.dumps(
+            fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            allow_nan=False,
+        )
+        digest = hashlib.sha256(
+            f"{self.ACCOUNT_KEY_DOMAIN}\n{canonical}".encode("utf-8")
+        ).hexdigest()
+        return f"acct_v2_{digest}"
 
 
 class TradeDirection(str, Enum):

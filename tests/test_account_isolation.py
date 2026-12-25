@@ -4,12 +4,18 @@ legacy migration fail-closed behaviour, restart and concurrency safety.
 Covers the account-isolation contract: a shared SQLite database must never mix
 the daily equity baseline or the equity high-water mark of two MT5 accounts.
 """
+import os
+import re
 import sqlite3
+import subprocess
+import sys
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 import execution
 from contracts import AccountIdentity
@@ -103,6 +109,109 @@ def test_risk_manager_fails_closed_when_identity_is_invalid(monkeypatch, tmp_pat
     manager = RiskManager(cfg(), SimpleNamespace(), Store(tmp_path / "risk.db"))
     with pytest.raises(RiskRejected, match="Account identity cannot be established"):
         manager._daily_limits(fake.account_info())
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+KEY_PATTERN = re.compile(r"acct_v2_[0-9a-f]{64}")
+
+
+def identity(**overrides):
+    """AccountIdentity built the way the RiskManager builds it (from account_info)."""
+    values = dict(login=10001, server="Broker-A", currency="USD", trade_mode=0)
+    values.update(overrides)
+    return AccountIdentity.from_account_info(SimpleNamespace(**values))
+
+
+# ------------------------------------------------ collision-resistant keys
+
+def test_account_key_is_a_full_v2_sha256_digest():
+    """No sanitization/truncation: the key is a domain-separated SHA-256."""
+    key = identity().account_key
+    assert KEY_PATTERN.fullmatch(key)
+    assert len(key) == 72  # store limit is 256 chars: always fits
+    assert "10001" not in key  # the login is not recoverable from the key
+
+
+def test_space_and_underscore_servers_get_distinct_keys():
+    """'Broker A' vs 'Broker_A' collided under the legacy sanitizer."""
+    assert (identity(server="Broker A").account_key
+            != identity(server="Broker_A").account_key)
+
+
+def test_servers_sharing_the_first_64_characters_get_distinct_keys():
+    """Legacy keys truncated at 64 characters: long shared prefixes collided."""
+    shared = "S" * 64
+    assert (identity(server=shared + "AAA").account_key
+            != identity(server=shared + "BBB").account_key)
+
+
+def test_unicode_server_names_get_distinct_keys():
+    """Legacy sanitization erased non-ASCII characters entirely."""
+    keys = {identity(server=name).account_key for name in (
+        "Demo-Server", "Demo-Server-α", "Demo-Server-β", "Сервер-Демо", "服务器-演示")}
+    assert len(keys) == 5
+
+
+def test_same_login_on_different_servers_gets_distinct_keys():
+    keys = {identity(server=name).account_key for name in ("Broker-A", "Broker-B", "Broker C")}
+    assert len(keys) == 3
+
+
+def test_different_currencies_get_distinct_keys():
+    assert identity(currency="USD").account_key != identity(currency="EUR").account_key
+
+
+def test_different_trade_modes_get_distinct_keys():
+    keys = {identity(trade_mode=mode).account_key for mode in (0, 1, 2)}
+    assert len(keys) == 3
+
+
+def test_identical_metadata_yields_identical_keys():
+    from_account_info = identity().account_key
+    direct = AccountIdentity(login=10001, broker_server="Broker-A",
+                              currency="USD", trade_mode=0).account_key
+    assert from_account_info == direct == identity().account_key
+
+
+def test_account_key_is_stable_across_python_processes():
+    """PYTHONHASHSEED must not leak into the identity digest."""
+    script = (
+        "from types import SimpleNamespace\n"
+        "from contracts import AccountIdentity\n"
+        "info = SimpleNamespace(login=10001, server='Broker A', currency='USD', trade_mode=0)\n"
+        "print(AccountIdentity.from_account_info(info).account_key)\n"
+    )
+    expected = identity(server="Broker A").account_key
+    outputs = set()
+    for seed in ("0", "1", "42"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=REPO_ROOT, env=env,
+            capture_output=True, text=True, check=True,
+        )
+        outputs.add(result.stdout.strip())
+    assert outputs == {expected}
+
+
+def test_account_key_covers_the_account_not_symbol_or_magic():
+    """Account-wide risk scope: symbol/magic must not fork the identity."""
+    base = AccountIdentity(login=10001, broker_server="Broker-A",
+                           currency="USD", trade_mode=0)
+    variant = AccountIdentity(login=10001, broker_server="Broker-A",
+                               currency="USD", trade_mode=0,
+                               symbol="EURUSD", magic_number=777)
+    assert base.account_key == variant.account_key
+
+
+def test_invalid_identity_fields_fail_closed_at_key_construction():
+    for bad in (
+        dict(login=10001, broker_server="", currency="USD", trade_mode=0),
+        dict(login=10001, broker_server="   ", currency="USD", trade_mode=0),
+        dict(login=10001, broker_server="Broker-A", currency="USD", trade_mode=3),
+        dict(login=0, broker_server="Broker-A", currency="USD", trade_mode=0),
+    ):
+        with pytest.raises(ValidationError):
+            AccountIdentity(**bad)
 
 
 # ------------------------------------------------------- account isolation
@@ -209,7 +318,75 @@ def test_concurrent_baseline_creation_yields_single_row(tmp_path):
     assert rows[0][0] == results[0]
 
 
+def test_legacy_collision_pair_gets_isolated_risk_state(monkeypatch, tmp_path):
+    """'Broker A' vs 'Broker_A' with the SAME login: the exact pair the legacy
+    sanitizer merged must have fully isolated baseline and peak on one DB.
+
+    If the keys still collided, account B (9600) would inherit A's 10k baseline
+    and 11k peak: the daily loss veto (9600 vs 10k baseline) or the drawdown
+    veto (9600 < 11k * 0.95) would fire. B must stay clean.
+    """
+    from datetime import datetime as dt
+
+    store = Store(tmp_path / "collision.db")
+    manager = RiskManager(cfg(), SimpleNamespace(), store)
+    monkeypatch.setattr(execution, "broker_day_key", lambda now, offset: DAY)
+    monkeypatch.setattr(execution, "broker_day_start_utc",
+                        lambda now, offset: dt(2026, 6, 10, 22, tzinfo=UTC))
+
+    account_a = FakeMT5(equity=10000.0, login=10001, server="Broker A")
+    monkeypatch.setattr(execution, "mt5", account_a)
+    manager._daily_limits(account_a.account_info())      # A: baseline 10k, peak 10k
+    account_a.equity = 11000.0
+    manager._daily_limits(account_a.account_info())      # A: peak -> 11k
+
+    # The collision twin: same login, same currency, same trade mode.
+    account_b = FakeMT5(equity=9600.0, login=10001, server="Broker_A")
+    monkeypatch.setattr(execution, "mt5", account_b)
+    manager._daily_limits(account_b.account_info())      # B: fresh baseline/peak
+
+    # A's own persisted state survives untouched when A reconnects.
+    monkeypatch.setattr(execution, "mt5", account_a)
+    account_a.equity = 10900.0
+    manager._daily_limits(account_a.account_info())      # A peak stays 11k; no veto
+
+    with sqlite3.connect(tmp_path / "collision.db") as db:
+        baselines = db.execute("SELECT account_id, equity FROM daily_baseline_v2").fetchall()
+        peaks = db.execute("SELECT account_id, value FROM equity_state_v2").fetchall()
+    assert len(baselines) == 2 and len({row[0] for row in baselines}) == 2
+    assert {round(row[1]) for row in baselines} == {10000, 9600}
+    assert len(peaks) == 2 and len({row[0] for row in peaks}) == 2
+    assert {round(row[1]) for row in peaks} == {11000, 9600}
+
+
 # ------------------------------------------------------ legacy migration
+
+def test_identity_format_change_requires_fresh_baselines(tmp_path):
+    """Risk state written under legacy-format keys is never mapped onto the
+    new identity keys: fresh baseline/peak from current equity only, legacy
+    rows preserved verbatim for audit (no silent mapping, no state transfer)."""
+    path = tmp_path / "legacy_keys.db"
+    store = Store(path)
+    # What the pre-fix sanitizer produced for server "Broker A", login 10001.
+    legacy_key = "Broker_A__10001__USD__t0"
+    store.get_or_create_baseline(legacy_key, DAY, 8000.0)
+    store.peak_equity(legacy_key, 12000.0)
+
+    info = SimpleNamespace(login=10001, server="Broker A", currency="USD", trade_mode=0)
+    new_key = AccountIdentity.from_account_info(info).account_key
+    assert new_key != legacy_key  # no old-key -> new-key mapping ever happens
+    # The new identity owns nothing: a fresh baseline and peak are required.
+    assert store.get_or_create_baseline(new_key, DAY, 9600.0) == 9600.0
+    assert store.peak_equity(new_key, 9600.0) == 9600.0
+    # Legacy records are preserved untouched for audit.
+    with sqlite3.connect(path) as db:
+        assert db.execute(
+            "SELECT equity FROM daily_baseline_v2 WHERE account_id=?",
+            (legacy_key,)).fetchone()[0] == 8000.0
+        assert db.execute(
+            "SELECT value FROM equity_state_v2 WHERE account_id=? AND key='peak'",
+            (legacy_key,)).fetchone()[0] == 12000.0
+
 
 def test_legacy_risk_state_is_untrusted_and_preserved(tmp_path):
     """v1 rows have no account ownership: never inherited, never deleted."""

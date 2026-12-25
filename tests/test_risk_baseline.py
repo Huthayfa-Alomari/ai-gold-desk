@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 import execution
+from contracts import AccountIdentity
 from execution import RiskManager, RiskRejected
 from store import Store
 
@@ -71,7 +72,10 @@ def test_daily_loss_measured_from_start_of_day_baseline(tmp_path, monkeypatch):
     manager, store = risk_with_store(tmp_path, fake)
     monkeypatch.setattr(execution, "mt5", fake)
     day_key = broker_day_key(datetime.now(timezone.utc), 2)
-    store.get_or_create_baseline(ACCOUNT_A, day_key, 10000.0)
+    # Seed the baseline under the identity-derived key the pipeline reads;
+    # risk state is owned by the account identity, not a hand-written ID.
+    account_id = AccountIdentity.from_account_info(fake.account_info()).account_key
+    store.get_or_create_baseline(account_id, day_key, 10000.0)
     with pytest.raises(RiskRejected, match="Daily loss limit reached"):
         manager._daily_limits(fake.account_info())
 
@@ -90,7 +94,10 @@ def test_max_drawdown_blocks_when_equity_below_peak(tmp_path, monkeypatch):
     fake = FakeMT5(equity=9400.0)
     manager, store = risk_with_store(tmp_path, fake)
     monkeypatch.setattr(execution, "mt5", fake)
-    store.peak_equity(ACCOUNT_A, 10000.0)  # high-water mark from earlier in the week
+    # High-water mark from earlier in the week, written under the same
+    # identity-derived key the pipeline reads.
+    account_id = AccountIdentity.from_account_info(fake.account_info()).account_key
+    store.peak_equity(account_id, 10000.0)
     with pytest.raises(RiskRejected, match="Max drawdown breached"):
         manager._daily_limits(fake.account_info())
 
