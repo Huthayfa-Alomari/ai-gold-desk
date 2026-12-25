@@ -45,7 +45,7 @@ CFG = load()
 SYMBOL = CFG.symbol
 DATA = MarketData(CFG)
 STORE = Store()
-TELEGRAM = TelegramBot()
+TELEGRAM = TelegramBot(audit=STORE.append_event)
 RISK = RiskManager(CFG, DATA, STORE)
 GATEWAY = ExecutionGateway(CFG, RISK, STORE, TELEGRAM)
 CALENDAR = ManualFileCalendar("events.txt")

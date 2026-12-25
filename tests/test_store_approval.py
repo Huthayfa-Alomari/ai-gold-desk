@@ -78,3 +78,28 @@ def test_legacy_approval_database_migrates_and_fails_closed(tmp_path):
     token = store.create_approval("new", {"direction": "SELL"}, 60)
     assert len(token) == 32
     assert store.decide_approval("new", "APPROVED", "test-user", token) is not None
+
+
+def test_concurrent_approval_attempts_exactly_one_wins(tmp_path):
+    """Two concurrent consumers with the same valid token: SQLite immediate
+    transactions guarantee exactly one wins; the loser is not consumed."""
+    import threading
+    path = tmp_path / "race.db"
+    store = Store(path)
+    token = store.create_approval("race", {"direction": "BUY", "volume": 0.01}, 60)
+    results = []
+    barrier = threading.Barrier(2)
+
+    def consumer(store_index):
+        race_store = Store(path) if store_index else store
+        barrier.wait()
+        results.append(race_store.decide_approval("race", "APPROVED", "user", token))
+
+    threads = [threading.Thread(target=consumer, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(result is not None for result in results) == [False, True]
+    assert store.get_approval("race")["status"] == "APPROVED"
+    assert store.get_approval("race")["decided_by"] in {"user"}
