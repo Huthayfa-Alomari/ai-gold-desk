@@ -39,6 +39,11 @@ def position(*, magic=20251218, profit=0.0, swap=0.0):
     return SimpleNamespace(magic=magic, profit=profit, swap=swap)
 
 
+def account(equity=10_000.0):
+    return SimpleNamespace(equity=equity, login=10001, server="Demo-Server",
+                           currency="USD", trade_mode=0)
+
+
 def manager():
     cfg = SimpleNamespace(
         symbol="XAUUSD",
@@ -63,7 +68,7 @@ def test_partial_exit_deals_count_as_one_trade_and_manual_deals_are_ignored(monk
     )
     monkeypatch.setattr(execution, "mt5", fake)
 
-    manager()._daily_limits(SimpleNamespace(equity=10_000.0))
+    manager()._daily_limits(account())
 
 
 def test_daily_trade_limit_counts_unique_ea_positions_not_deal_rows(monkeypatch):
@@ -80,7 +85,7 @@ def test_daily_trade_limit_counts_unique_ea_positions_not_deal_rows(monkeypatch)
     risk.cfg.max_trades_per_day = 2
 
     with pytest.raises(RiskRejected, match="Daily trade limit"):
-        risk._daily_limits(SimpleNamespace(equity=10_000.0))
+        risk._daily_limits(account())
 
 
 def test_daily_loss_includes_realized_and_open_floating_pnl(monkeypatch):
@@ -91,7 +96,7 @@ def test_daily_loss_includes_realized_and_open_floating_pnl(monkeypatch):
     monkeypatch.setattr(execution, "mt5", fake)
 
     with pytest.raises(RiskRejected, match="Daily loss limit"):
-        manager()._daily_limits(SimpleNamespace(equity=10_000.0))
+        manager()._daily_limits(account())
 
 
 def test_max_open_positions_counts_only_this_ea(monkeypatch):
@@ -105,7 +110,7 @@ def test_max_open_positions_counts_only_this_ea(monkeypatch):
     monkeypatch.setattr(execution, "mt5", fake)
 
     with pytest.raises(RiskRejected, match="Maximum open positions"):
-        manager()._daily_limits(SimpleNamespace(equity=10_000.0))
+        manager()._daily_limits(account())
 
 
 def test_missing_deal_metadata_fails_closed(monkeypatch):
@@ -113,7 +118,7 @@ def test_missing_deal_metadata_fails_closed(monkeypatch):
     monkeypatch.setattr(execution, "mt5", fake)
 
     with pytest.raises(RiskRejected, match="Deal metadata"):
-        manager()._daily_limits(SimpleNamespace(equity=10_000.0))
+        manager()._daily_limits(account())
 
 
 
@@ -125,4 +130,4 @@ def test_non_finite_daily_pnl_fails_closed(monkeypatch):
     monkeypatch.setattr(execution, "mt5", fake)
 
     with pytest.raises(RiskRejected, match="invalid"):
-        manager()._daily_limits(SimpleNamespace(equity=10_000.0))
+        manager()._daily_limits(account())

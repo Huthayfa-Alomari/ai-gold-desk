@@ -19,8 +19,13 @@ def cfg(**overrides):
     return SimpleNamespace(**values)
 
 
-def account(equity=10000.0):
-    return SimpleNamespace(equity=equity, trade_mode=0)
+def account(equity=10000.0, login=10001, server="Demo-Server", currency="USD",
+             trade_mode=0):
+    return SimpleNamespace(equity=equity, login=login, server=server,
+                           currency=currency, trade_mode=trade_mode)
+
+
+ACCOUNT_A = "Demo-Server__10001__USD__t0"
 
 
 class FakeMT5:
@@ -53,10 +58,10 @@ def test_baseline_persists_across_restart_same_broker_day(tmp_path, monkeypatch)
     manager, store = risk_with_store(tmp_path, fake)
     monkeypatch.setattr(execution, "mt5", fake)
     day_key = broker_day_key(datetime.now(timezone.utc), 2)
-    first = store.get_or_create_baseline(day_key, 10000.0)
+    first = store.get_or_create_baseline(ACCOUNT_A, day_key, 10000.0)
     assert first == 10000.0
     # Same broker day after a restart: the stored baseline is reused, not reset.
-    again = store.get_or_create_baseline(day_key, 9700.0)
+    again = store.get_or_create_baseline(ACCOUNT_A, day_key, 9700.0)
     assert again == 10000.0
 
 
@@ -66,7 +71,7 @@ def test_daily_loss_measured_from_start_of_day_baseline(tmp_path, monkeypatch):
     manager, store = risk_with_store(tmp_path, fake)
     monkeypatch.setattr(execution, "mt5", fake)
     day_key = broker_day_key(datetime.now(timezone.utc), 2)
-    store.get_or_create_baseline(day_key, 10000.0)
+    store.get_or_create_baseline(ACCOUNT_A, day_key, 10000.0)
     with pytest.raises(RiskRejected, match="Daily loss limit reached"):
         manager._daily_limits(fake.account_info())
 
@@ -77,33 +82,33 @@ def test_new_broker_day_resets_baseline(tmp_path, monkeypatch):
     monkeypatch.setattr(execution, "mt5", fake)
     first_day = "2026-06-10"
     second_day = "2026-06-11"
-    assert store.get_or_create_baseline(first_day, 10000.0) == 10000.0
-    assert store.get_or_create_baseline(second_day, 9900.0) == 9900.0  # new day, new baseline
+    assert store.get_or_create_baseline(ACCOUNT_A, first_day, 10000.0) == 10000.0
+    assert store.get_or_create_baseline(ACCOUNT_A, second_day, 9900.0) == 9900.0  # new day, new baseline
 
 
 def test_max_drawdown_blocks_when_equity_below_peak(tmp_path, monkeypatch):
     fake = FakeMT5(equity=9400.0)
     manager, store = risk_with_store(tmp_path, fake)
     monkeypatch.setattr(execution, "mt5", fake)
-    store.peak_equity(10000.0)  # high-water mark from earlier in the week
+    store.peak_equity(ACCOUNT_A, 10000.0)  # high-water mark from earlier in the week
     with pytest.raises(RiskRejected, match="Max drawdown breached"):
         manager._daily_limits(fake.account_info())
 
 
 def test_peak_equity_updates_high_water_mark(tmp_path):
     store = Store(tmp_path / "peak.db")
-    assert store.peak_equity(10000.0) == 10000.0
-    assert store.peak_equity(10500.0) == 10500.0
-    assert store.peak_equity(10300.0) == 10500.0  # drawdown does not lower the peak
-    assert Store(tmp_path / "peak.db").peak_equity(10300.0) == 10500.0  # persists
+    assert store.peak_equity(ACCOUNT_A, 10000.0) == 10000.0
+    assert store.peak_equity(ACCOUNT_A, 10500.0) == 10500.0
+    assert store.peak_equity(ACCOUNT_A, 10300.0) == 10500.0  # drawdown does not lower the peak
+    assert Store(tmp_path / "peak.db").peak_equity(ACCOUNT_A, 10300.0) == 10500.0  # persists
 
 
 def test_invalid_equity_values_fail_closed(tmp_path):
     store = Store(tmp_path / "invalid.db")
     with pytest.raises(ValueError):
-        store.get_or_create_baseline("2026-06-10", float("nan"))
+        store.get_or_create_baseline(ACCOUNT_A, "2026-06-10", float("nan"))
     with pytest.raises(ValueError):
-        store.peak_equity(-1.0)
+        store.peak_equity(ACCOUNT_A, -1.0)
 
 
 def test_history_window_uses_broker_midnight(tmp_path, monkeypatch):
