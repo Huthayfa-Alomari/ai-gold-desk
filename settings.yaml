@@ -25,3 +25,11 @@ min_sl_atr: 0.8
 max_sl_atr: 3.0
 magic_number: 20251218
 deviation_points: 20
+
+# Broker calendar assumptions for D1/W1 continuity validation:
+# - server_observes_dst: true only when the broker server clock shifts with DST.
+# - calendar_holidays: broker-closed SERVER dates (YYYY-MM-DD) that are not
+#   weekends. There is no universal XAUUSD exchange calendar; unexplained gaps
+#   fail closed (DataError) until the closure is configured here.
+server_observes_dst: false
+calendar_holidays: []

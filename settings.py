@@ -1,12 +1,20 @@
+from datetime import date as _date
 from pathlib import Path
 from typing import Literal
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     symbol: str = "XAUUSD"
     server_utc_offset_hours: float = Field(default=2, ge=-12, le=14)
+    # Broker calendar assumptions for D1/W1 continuity validation.
+    # server_observes_dst: true when the broker server clock shifts with DST
+    # (EET-style brokers); D1/W1 spacings then tolerate the +/-3600s shift.
+    server_observes_dst: bool = False
+    # Broker-closed server dates (YYYY-MM-DD) that are NOT weekends, e.g.
+    # Christmas/New Year closures. Unknown gaps fail closed (DataError).
+    calendar_holidays: list[str] = Field(default_factory=list)
     max_tick_age_seconds: int = Field(default=60, gt=0)
     min_bars: int = Field(default=220, ge=200)
     risk_pct: float = Field(default=0.5, gt=0, le=2)
@@ -30,6 +38,18 @@ class Settings(BaseModel):
     max_sl_atr: float = Field(default=3.0, gt=0)
     magic_number: int = Field(default=20251218, ge=1)
     deviation_points: int = Field(default=20, ge=0)
+
+    @field_validator("calendar_holidays")
+    @classmethod
+    def validate_holiday_dates(cls, values: list[str]) -> list[str]:
+        for entry in values:
+            try:
+                _date.fromisoformat(str(entry))
+            except ValueError:
+                raise ValueError(
+                    f"calendar_holidays entries must be ISO dates (YYYY-MM-DD): {entry!r}"
+                ) from None
+        return values
 
 def load(path: Path = Path(__file__).with_name("settings.yaml")) -> Settings:
     return Settings(**(yaml.safe_load(path.read_text(encoding="utf-8")) or {}))
