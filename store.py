@@ -126,7 +126,7 @@ class Store:
                 else:
                     cur = db.execute(
                         "UPDATE approvals SET status=?, decided_by=?, decided_at=? "
-                        "WHERE approval_id=? AND status='PENDING' AND expires_at>eload?>",
+                        "WHERE approval_id=? AND status='PENDING' AND expires_at>?",
                         (decision, actor, now, approval_id, now),
                     )
                     if cur.rowcount != 1:

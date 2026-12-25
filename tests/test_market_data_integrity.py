@@ -45,14 +45,15 @@ def make_data():
 
 
 def test_missing_midweek_candle_is_rejected(monkeypatch):
-    now = int(_time.time())
-    anchor = (now // 3600) * 3600
+    # Fixed midweek anchor keeps the hole off weekends: deterministic.
+    anchor = int(datetime(2026, 6, 11, 12, 0, tzinfo=UTC).timestamp())  # Thursday
     times = [anchor - (299 - i) * 3600 for i in range(300)]
-    times.remove(times[150])  # midweek hole
+    times.remove(times[150])  # midweek hole (~Wednesday 2026-06-03)
+    assert not market_closed_fn(times[150] + 3600)  # guard: hole is a weekday bar
     fake = FakeMT5([bar(t) for t in times])
     monkeypatch.setattr(engine, "mt5", fake)
     with pytest.raises(DataError, match="Missing or inconsistent"):
-        make_data().candles("H1")
+        make_data().candles("H1", now_ts=times[-1] + 3600)
 
 
 def test_duplicate_candle_is_rejected_not_dropped(monkeypatch):
