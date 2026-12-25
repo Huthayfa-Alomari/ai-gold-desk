@@ -5,6 +5,7 @@ individual components are migrated to these contracts.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from enum import Enum
 from math import isclose, isfinite
@@ -25,6 +26,58 @@ class ContractModel(BaseModel):
     )
 
     schema_version: str = CONTRACT_VERSION
+
+
+class AccountIdentity(ContractModel):
+    """Stable identity of the connected MT5 account for account-scoped risk state.
+
+    Identity components (no secrets): broker server, login, currency and trade
+    mode. The equity baseline and equity peak are ACCOUNT-WIDE risk state, so
+    symbol/magic are not part of the persistence key; they remain available for
+    future strategy-scoped state. Legacy rows without identifiable ownership
+    are never mapped onto an identity (fail-closed migration).
+    """
+
+    login: int = Field(gt=0)
+    broker_server: str = Field(min_length=1, max_length=128)
+    currency: str = Field(min_length=1, max_length=16)
+    trade_mode: int = Field(ge=0, le=2)
+    symbol: str = "XAUUSD"
+    magic_number: int = Field(default=0, ge=0)
+
+    @field_validator("broker_server", "currency")
+    @classmethod
+    def no_placeholder_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or cleaned.lower() in {"unknown", "none", "n/a", "null", "-"}:
+            raise ValueError("account identity field is a placeholder, not a real value")
+        return cleaned
+
+    @classmethod
+    def from_account_info(cls, account: Any) -> "AccountIdentity":
+        """Build and validate identity from an MT5 account_info-like object.
+
+        Every required field must exist and be valid; missing or ambiguous
+        metadata raises (callers fail closed).
+        """
+        missing = [name for name in ("login", "server", "currency", "trade_mode")
+                   if getattr(account, name, None) is None]
+        if missing:
+            raise ValueError(f"account is missing identity fields: {missing}")
+        return cls(
+            login=int(account.login),
+            broker_server=str(account.server),
+            currency=str(account.currency),
+            trade_mode=int(account.trade_mode),
+        )
+
+    @property
+    def account_key(self) -> str:
+        """Readable, SQL/filesystem-safe stable key (never contains secrets)."""
+        def sanitize(text: str) -> str:
+            return re.sub(r"[^A-Za-z0-9._-]", "_", text)[:64]
+        return (f"{sanitize(self.broker_server)}__{self.login}__"
+                f"{sanitize(self.currency)}__t{self.trade_mode}")
 
 
 class TradeDirection(str, Enum):

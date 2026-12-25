@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 import time
 from datetime import datetime, timezone
+
+from contracts import AccountIdentity
 from market_data_engine import mt5
 from timezones import broker_day_key, broker_day_start_utc
 
@@ -22,17 +24,31 @@ class RiskManager:
             raise RiskRejected("Execution is DEMO-only; live accounts are blocked in this build")
         return account
 
+    def _account_identity(self, account) -> AccountIdentity:
+        """Validated identity of the account whose risk state is consulted.
+
+        Missing or ambiguous identity fields fail closed: risk state must never
+        be read or written against an unknown account.
+        """
+        try:
+            return AccountIdentity.from_account_info(account)
+        except (TypeError, ValueError) as exc:
+            raise RiskRejected(f"Account identity cannot be established: {exc}") from exc
+
     def _daily_limits(self, account):
         now = datetime.now(timezone.utc)
         # Daily counters and the loss baseline roll at BROKER midnight, not UTC midnight.
         day_key = broker_day_key(now, self.cfg.server_utc_offset_hours)
         day_start = broker_day_start_utc(now, self.cfg.server_utc_offset_hours)
+        # Baseline and equity peak are ACCOUNT-SCOPED: switching accounts must
+        # never import another account's baseline or high-water mark.
+        account_id = self._account_identity(account).account_key
         baseline_equity = (
-            self.store.get_or_create_baseline(day_key, float(account.equity))
+            self.store.get_or_create_baseline(account_id, day_key, float(account.equity))
             if self.store is not None else float(account.equity)
         )
         peak = (
-            self.store.peak_equity(float(account.equity))
+            self.store.peak_equity(account_id, float(account.equity))
             if self.store is not None else float(account.equity)
         )
         deals = mt5.history_deals_get(day_start, now)

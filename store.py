@@ -1,4 +1,11 @@
-"""SQLite persistence for bar claims, single-use approvals and audit events."""
+"""SQLite persistence for bar claims, single-use approvals and audit events.
+
+Risk state (daily equity baseline, equity peak) is ACCOUNT-SCOPED since schema
+version 2: every row is keyed by a stable account identity string supplied by
+the RiskManager. Legacy v1 rows carry no identifiable account ownership, are
+never imported into the new tables and are never read by the risk pipeline
+(fail-closed); they remain untouched on disk for data preservation.
+"""
 from __future__ import annotations
 import hashlib
 import hmac
@@ -10,6 +17,9 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+
+SCHEMA_VERSION = 2
 
 
 class Store:
@@ -37,6 +47,21 @@ class Store:
                 day TEXT PRIMARY KEY, equity REAL NOT NULL, created_at REAL NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS equity_state(
                 key TEXT PRIMARY KEY, value REAL NOT NULL)""")
+            # Additive v2 migration: account-scoped risk state. The legacy tables
+            # above are preserved verbatim; their rows have no account ownership
+            # and are deliberately not migrated into the scoped tables.
+            db.execute("""CREATE TABLE IF NOT EXISTS daily_baseline_v2(
+                account_id TEXT NOT NULL, day TEXT NOT NULL, equity REAL NOT NULL,
+                created_at REAL NOT NULL, PRIMARY KEY(account_id, day))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS equity_state_v2(
+                account_id TEXT NOT NULL, key TEXT NOT NULL, value REAL NOT NULL,
+                PRIMARY KEY(account_id, key))""")
+            current_version = int(db.execute("PRAGMA user_version").fetchone()[0])
+            if current_version < SCHEMA_VERSION:
+                # PRAGMA user_version participates in the surrounding SQLite
+                # transaction, so the stamp rolls back with any failed DDL:
+                # the migration is atomic and restart-safe (idempotent on rerun).
+                db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
     def _connect(self):
@@ -78,7 +103,7 @@ class Store:
         with self._connect() as db:
             db.execute(
                 "INSERT INTO approvals(approval_id,payload_json,created_at,expires_at,status,decided_by,decided_at,proposal_hash,approval_token) "
-                "VALUES(?,?,?,?, 'PENDING', NULL, NULL, ?, ?)",
+                "VALUES(?,?,?, 'PENDING', NULL, NULL, ?, ?)",
                 (approval_id, json.dumps(payload, ensure_ascii=False, allow_nan=False),
                  now, now + ttl, proposal_hash, approval_token),
             )
@@ -165,33 +190,70 @@ class Store:
             db.execute("INSERT INTO audit(created_at,event,payload_json) VALUES(?,?,?)",
                        (time.time(), event, json.dumps(payload, ensure_ascii=False, default=str)))
 
-    def get_or_create_baseline(self, day_key: str, equity: float) -> float:
-        """Start-of-day equity baseline; the first check of a broker day fixes it,
-        and restarts on the same day reuse the stored value (recovery semantics)."""
+    @staticmethod
+    def _require_account_id(account_id: str) -> str:
+        if not isinstance(account_id, str) or not account_id.strip() or len(account_id) > 256:
+            raise ValueError("risk state requires a non-empty account identity")
+        return account_id
+
+    def get_or_create_baseline(self, account_id: str, day_key: str, equity: float) -> float:
+        """Account-scoped start-of-day equity baseline.
+
+        The first check of a broker day fixes the baseline for THAT account;
+        restarts on the same day reuse the stored value (recovery semantics).
+        The write happens inside an immediate transaction, so concurrent
+        creators converge on a single row instead of racing.
+        """
+        account_id = self._require_account_id(account_id)
+        if not isinstance(day_key, str) or not day_key.strip():
+            raise ValueError("baseline day key must be a non-empty string")
         if not (isinstance(equity, float) and math.isfinite(equity)) or equity <= 0:
             raise ValueError("baseline equity must be a positive finite number")
         with self._connect() as db:
-            row = db.execute("SELECT equity FROM daily_baseline WHERE day=?", (day_key,)).fetchone()
-            if row is not None:
-                return float(row["equity"])
-            db.execute("INSERT INTO daily_baseline(day, equity, created_at) VALUES(?,?,?)",
-                       (day_key, float(equity), time.time()))
-        return float(equity)
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "INSERT INTO daily_baseline_v2(account_id, day, equity, created_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(account_id, day) DO NOTHING",
+                (account_id, day_key, float(equity), time.time()),
+            )
+            row = db.execute(
+                "SELECT equity FROM daily_baseline_v2 WHERE account_id=? AND day=?",
+                (account_id, day_key),
+            ).fetchone()
+        stored = float(row["equity"])
+        if not math.isfinite(stored) or stored <= 0:
+            raise ValueError("stored baseline equity is invalid; fail-closed")
+        return stored
 
-    def peak_equity(self, equity: float) -> float:
-        """Persistent equity high-water mark used for maximum-drawdown control."""
+    def peak_equity(self, account_id: str, equity: float) -> float:
+        """Account-scoped persistent equity high-water mark (max-drawdown control).
+
+        The peak never decreases; a corrupted stored record raises instead of
+        being silently replaced.
+        """
+        account_id = self._require_account_id(account_id)
         if not (isinstance(equity, float) and math.isfinite(equity)) or equity <= 0:
             raise ValueError("equity must be a positive finite number")
         with self._connect() as db:
-            row = db.execute("SELECT value FROM equity_state WHERE key='peak'").fetchone()
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT value FROM equity_state_v2 WHERE account_id=? AND key='peak'",
+                (account_id,),
+            ).fetchone()
             if row is None:
-                db.execute("INSERT INTO equity_state(key, value) VALUES('peak', ?)",
-                           (float(equity),))
+                db.execute(
+                    "INSERT INTO equity_state_v2(account_id, key, value) VALUES(?, 'peak', ?)",
+                    (account_id, float(equity)),
+                )
                 return float(equity)
             peak = float(row["value"])
+            if not math.isfinite(peak) or peak <= 0:
+                raise ValueError("stored equity peak is invalid; fail-closed")
             if equity > peak:
-                db.execute("INSERT OR REPLACE INTO equity_state(key, value) VALUES('peak', ?)",
-                           (float(equity),))
+                db.execute(
+                    "UPDATE equity_state_v2 SET value=? WHERE account_id=? AND key='peak'",
+                    (float(equity), account_id),
+                )
                 peak = float(equity)
         return peak
 
