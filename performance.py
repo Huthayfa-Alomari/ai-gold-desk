@@ -128,8 +128,8 @@ def calibration(records: list[dict]) -> dict:
     """
     valid = [rec for rec in records
              if isinstance(rec.get("confidence"), (int, float))
-             and isinstance(rec.get("win"), bool)
-             and 0 <= rec.get("confidence") <= 100]
+            and isinstance(rec.get("win"), bool)
+            and 0 <= rec.get("confidence") <= 100]
     if not valid:
         return {"records": len(records), "valid": 0, "brier": None, "buckets": []}
     edges = [0, 20, 40, 60, 80, 101]
@@ -156,11 +156,11 @@ def calibration(records: list[dict]) -> dict:
 def veto_quality(records: list[dict]) -> dict:
     """Grade Red Team blocks against what actually happened to the setup.
 
-    veto_records: [{"blocked": bool, "would_have_lost": bool}, ...]
+    records: [{"blocked": bool, "would_have_lost": bool}, ...]
     Precision = share of blocks that avoided a real loss; false_positive_rate
     counts blocked setups that would have won.
     """
-    valid = [rec for rec in veto_records
+    valid = [rec for rec in records
              if isinstance(rec.get("blocked"), bool)
              and isinstance(rec.get("would_have_lost"), bool)]
     if not valid:
