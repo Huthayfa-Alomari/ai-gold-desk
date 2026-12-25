@@ -10,3 +10,4 @@ backtest_summary.csv
 __pycache__/
 .pytest_cache/
 .venv/
+dashboard.html

@@ -54,7 +54,9 @@ SCHOOLS = {
     "trend": "You are the trend specialist. Assess W1/D1/H4/H1 alignment, EMA structure, volatility and breakouts.",
     "price_action": "You are the price-action specialist. Assess closed-candle structure, rejection, engulfing and wick/body proportions.",
     "mean_reversion": "You are the mean-reversion specialist. Assess statistical stretch, Bollinger location and volatility/trend regime.",
-    "news_macro": "You are the news/macro specialist. Assess only supplied event, news, USD/yield and risk-sentiment evidence. Never invent headlines.",
+    "macro": "You are the macro analyst. Assess USD, yields, real rates, central-bank stance and macro regimes from supplied evidence only.",
+    "news": "You are the news analyst. Assess the supplied high-impact calendar and event evidence. Never invent headlines; without news say NONE.",
+    "quant": "You are the quantitative researcher. Assess statistical edge, sample sizes, expectancy, drawdown and backtest validity from supplied research evidence. Distrust small samples and in-sample-only results.",
 }
 
 
@@ -127,8 +129,12 @@ def build_final_decision(verdict: dict, red_team: dict, *, ttl_seconds: int = 90
         ).model_dump(mode="json")
 
 
-def run_committee(data: dict, macro: dict, quick_llm, deep_llm) -> dict:
-    evidence = json.dumps({"market": data, "macro": macro}, ensure_ascii=False, default=str)
+def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict | None = None) -> dict:
+    """Run the specialist committee. `research` (backtest/performance stats)
+    is optional evidence consumed by the quantitative researcher school."""
+    evidence = json.dumps({"market": data, "macro": macro,
+                           "research": research or {}},
+                          ensure_ascii=False, default=str)
     initial = {}
     # Round 1: independent specialist assessments, validated against shared contracts.
     for role, mandate in SCHOOLS.items():
