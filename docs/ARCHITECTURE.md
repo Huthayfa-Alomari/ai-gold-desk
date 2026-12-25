@@ -21,8 +21,9 @@ MT5 ──► MarketData (closed candles only, integrity-validated)
    CTO verdict (deep tier) ──► typed contracts (FinalDecision/TradeProposal)
         │
         ▼
-   RiskManager (code-only gate: spread, RR, ATR, daily baseline,
-        │            drawdown, broker volume steps, demo-only)
+   RiskManager (code-only gate: spread, RR, ATR, account-scoped daily
+        │            baseline, account-scoped drawdown peak, broker volume
+        │            steps, demo-only)
         ▼
    Mode dispatch: signal_only / semi_auto (Telegram approval) / autonomous
 ```
@@ -40,9 +41,9 @@ MT5 ──► MarketData (closed candles only, integrity-validated)
 | `strategies/` | Plugin strategy framework: `SilverBulletStrategy` (spec §8A) and `FibRetracementStrategy` (spec §8B); typed signals with partial exit plans |
 | `committee.py` | 8 specialist schools + debate + Red Team + CTO; typed contract enforcement; fail-closed WAIT on malformed proposals |
 | `contracts.py` | Versioned pydantic contracts: MarketSnapshot, AgentReport, TradeProposal, RiskDecision, SimulationResult, FinalDecision; proposal-to-plan binding |
-| `execution.py` | The ONLY module that may call `mt5.order_send`. RiskManager + ExecutionGateway with revalidation, drift, demo-only enforcement |
-| `store.py` | SQLite: bar claims, hash-bound single-use approvals, daily equity baseline, equity peak, audit trail |
-| `telegram_bot.py` | Bot API polling, inline approve/reject callbacks, chat/user authorization, opaque one-time tokens |
+| `execution.py` | The ONLY module that may call `mt5.order_send`. RiskManager + ExecutionGateway with revalidation, drift, demo-only enforcement; risk state is read/written under a validated account identity (`AccountIdentity`), fail-closed on missing/ambiguous identity |
+| `store.py` | SQLite (schema version 2): bar claims, hash-bound single-use approvals, ACCOUNT-SCOPED daily equity baseline and equity peak (`daily_baseline_v2`, `equity_state_v2` keyed by account identity), audit trail; legacy unowned risk rows are preserved but never trusted |
+| `telegram_bot.py` | Bot API polling, inline approve/reject callbacks, chat/user authorization with fail-closed audit events for rejected/invalid callbacks, opaque one-time tokens |
 | `news.py` | Calendar providers (manual events.txt); freshness, duplicates, event windows; fail-closed |
 | `llm_router.py` | Ollama + OpenAI-compatible routing, quick/deep tiers, retries, fallback, schema-validated output |
 | `engine.py` | Backtest engines: `run` (single exit) and `run_managed` (TP1/2/3 partials, break-even, swap, commission) |
@@ -64,4 +65,6 @@ MT5 ──► MarketData (closed candles only, integrity-validated)
 
 ## Persistence
 
-`gold_desk.db` (SQLite, WAL): `meetings` (bar claims), `approvals` (payload hash + one-time token), `audit` (append-only events), `daily_baseline` (broker-day equity), `equity_state` (high-water mark), `experiments` (Time Machine records).
+`gold_desk.db` (SQLite, WAL, `PRAGMA user_version = 2`): `meetings` (bar claims), `approvals` (payload hash + one-time token), `audit` (append-only events), `daily_baseline_v2` (equity baseline per **(account identity, broker day)**), `equity_state_v2` (high-water mark per **(account identity, risk scope)** — equity drawdown is an ACCOUNT-WIDE scope), `experiments` (Time Machine records).
+
+**Account isolation:** every risk-state read/write is keyed by a stable account identity (broker server + login + currency + trade mode — no secrets). Two accounts sharing one database can never mix baselines or peaks; legacy v1 rows (no identifiable ownership) are never imported and never trusted; the migration is additive, transactional and restart-safe.

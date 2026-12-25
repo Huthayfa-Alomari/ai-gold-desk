@@ -2,8 +2,9 @@
 
 **Branch:** `feat/three-operating-modes`
 **PR:** [#1](https://github.com/Huthayfa-Alomari/ai-gold-desk/pull/1) — open, draft, not merged
-**Date:** 2026-12-25
-**Sandbox validation:** 165 tests passing offline on Python 3.12 before every push; CI runs the same suite on Windows Python 3.11.
+**Date:** 2026-12-25 (refreshed: account isolation, D1/W1 continuity, callback authorization)
+**Pre-fix baseline commit:** `4d59dad82692c2732e84a4e3e1b8f961f31a2edb` (CI Run #99, success)
+**Sandbox validation:** 207 tests passing offline on Python 3.12 (165 pre-fix + 42 new regressions) before every push; CI runs the same suite on Windows Python 3.11.
 **Scope disclaimer:** this is repository/code engineering with offline test evidence only. No connection was made to the user's MT5 terminal, Telegram bot, Ollama instance, or any broker. No order was ever sent. Live/real-money trading was neither enabled nor tested.
 
 ## 1. Executive summary
@@ -24,11 +25,24 @@ All safety defaults remain: `signal_only`, `dry_run=true`, `kill_switch=true`, `
 
 ## 3. Typed contracts and committee
 
-`contracts.py` (unchanged invariants, extended usage): versioned pydantic contracts; BUY/SELL requires a validated TradeProposal; Red Team block or risk veto cannot produce an executable decision. `committee.py` now runs **eight specialists** (SMC/ICT, Fibonacci, Trend, Price Action, Mean Reversion, Macro, News, Quant) plus the debate round, Red Team and CTO. The quant school receives the `research` evidence dict (structure, sessions, FVG, fib, strategy signals) via `run_committee(..., research=...)`. Malformed proposals fail closed to WAIT (`tests/test_contracts.py`, `tests/test_decision_adapter.py`, `tests/test_committee.py`, `test_phase3.py`).
+`contracts.py` (extended with `AccountIdentity`): versioned pydantic contracts; BUY/SELL requires a validated TradeProposal; Red Team block or risk veto cannot produce an executable decision. `committee.py` runs **eight specialists** (SMC/ICT, Fibonacci, Trend, Price Action, Mean Reversion, Macro, News, Quant) plus the debate round, Red Team and CTO. The quant school receives the `research` evidence dict (structure, sessions, FVG, fib, strategy signals) via `run_committee(..., research=...)`. Malformed proposals fail closed to WAIT (`tests/test_contracts.py`, `tests/test_decision_adapter.py`, `tests/test_committee.py`, `test_phase3.py`).
 
 ## 4. Market-data integrity
 
-`market_data_engine.py` now validates: closed candles only; duplicate candles rejected (not silently dropped); future timestamps rejected; intraday alignment to the timeframe grid; continuity gaps accepted only as weekend closure (deterministically tested); timeframe-scaled freshness with weekend relaxation; broker symbol specification validation at connect; reconnect recovery; multi-timeframe synchronization (`validate_mtf_sync`) before analysis. All failure modes raise `DataError` and every one has a regression test (`tests/test_market_data_integrity.py`, `tests/test_market_data.py`).
+`market_data_engine.py` validates: closed candles only; duplicate candles rejected (not silently dropped); future timestamps rejected; intraday alignment to the timeframe grid; D1/W1 gaps validated against explicit session rules (see §4.1); timeframe-scaled freshness with weekend and configured-holiday relaxation; broker symbol specification validation at connect; reconnect recovery; multi-timeframe synchronization (`validate_mtf_sync`) before analysis. All failure modes raise `DataError` and every one has a regression test (`tests/test_market_data_integrity.py`, `tests/test_market_data.py`, `tests/test_d1_w1_continuity.py`).
+
+### 4.1 D1/W1 continuity (P1 fix, this cycle)
+
+**Defect found:** the continuity rule accepted ANY integer-multiple timestamp gap on D1/W1 (`diff % timeframe == 0 → continue`), silently tolerating missing trading days, missing whole weeks and unexplained holiday-length holes.
+
+**Fix:** explicit closure model, fail closed:
+- D1: every skipped broker-server date must be a weekend day or an explicitly configured holiday (`settings.calendar_holidays`, ISO server dates); a weekday with no candle and no configured closure raises `DataError`.
+- W1: a skipped week is legitimate only when ALL five of its trading weekdays are configured holidays.
+- Alignment: D1/W1 stamps must hold one constant day-grid residue per broker (any fixed offset supported — the residue self-identifies the grid); a DST residue pair (exactly one hour apart) is accepted only when `settings.server_observes_dst` is explicitly set; spacing shifts beyond the DST hour are rejected.
+- Freshness relaxes on weekends AND configured holidays, so legitimate closures are not misread as stale feeds.
+- Documented limitations: there is no universal XAUUSD exchange calendar; the closure model is weekend + operator-configured holidays; DST-boundary day classification can fail closed (never silently pass). Operator guidance in [MT5_SETUP.md](MT5_SETUP.md).
+
+18 deterministic fixed-clock tests cover: normal consecutive D1, missing weekday, valid weekend closure, holiday configured vs not, broker-offset residue grids, DST shift with/without the flag, DST residue pair, stale/future/duplicate/misaligned/insufficient history, missing W1 candle, full holiday week, weekly DST, holiday freshness relaxation.
 
 ## 5. Market scanner and features
 
@@ -41,11 +55,26 @@ All safety defaults remain: `signal_only`, `dry_run=true`, `kill_switch=true`, `
 
 ## 7. Risk management
 
-`execution.py` RiskManager: unchanged spread/RR/ATR/volume gates, now with broker-day alignment (daily counters and baseline roll at broker midnight via `timezones.broker_day_*`), a persistent start-of-day equity baseline in SQLite (`store.get_or_create_baseline`) with restart-recovery semantics, conservative effective loss (max of deal-based P/L loss and baseline-to-equity drop), and a persistent equity high-water mark with a max-drawdown veto (`store.peak_equity`). Proposal-to-plan binding (`validate_proposal_plan_binding`) is enforced before any approval is requested (`tests/test_risk_baseline.py`, `tests/test_daily_limits.py`).
+`execution.py` RiskManager: unchanged spread/RR/ATR/volume gates, broker-day alignment (daily counters and baseline roll at broker midnight via `timezones.broker_day_*`), a conservative effective loss (max of deal-based P/L loss and baseline-to-equity drop), and a max-drawdown veto — now all against ACCOUNT-SCOPED state (see §7.1). Proposal-to-plan binding (`validate_proposal_plan_binding`) is enforced before any approval is requested (`tests/test_risk_baseline.py`, `tests/test_daily_limits.py`, `tests/test_account_isolation.py`).
 
-## 8. Approval security (unchanged, regression-covered)
+### 7.1 Account isolation (P1 fix, this cycle)
 
-SHA-256 canonical payload hash; 128-bit one-time opaque token; single-use within a SQLite immediate transaction; expiry; constant-time comparisons; tampered payloads audited and rejected; legacy database migration fails closed; callback authorization by chat and user id (`tests/test_store_approval.py`).
+**Defect found:** `daily_baseline` was keyed by broker day only and the equity peak was one global row — a shared SQLite database mixed the daily baseline and high-water mark between MT5 accounts (account switching could import or reset another account's risk state).
+
+**Fix:**
+- Typed `AccountIdentity` contract (broker server + login + currency + trade mode; no secrets; placeholder values rejected) with a stable readable `account_key`.
+- Schema v2 (additive): `daily_baseline_v2(account_id, day)` and `equity_state_v2(account_id, key)`; `PRAGMA user_version` stamping; migration is transactional (DDL + stamp in one SQLite transaction), restart-safe and idempotent.
+- Legacy v1 rows have no identifiable ownership: preserved untouched, never imported, never trusted. A fresh account-scoped baseline is established on first use; the deal-based conservative loss signal still covers the same broker day, so no intraday loss is masked.
+- RiskManager validates the connected account identity before reading/writing risk state; missing login/server/currency or invalid trade mode fails closed.
+- Baseline creation and peak updates run inside `BEGIN IMMEDIATE` transactions (concurrent creators converge on one row); corrupted stored records raise instead of being silently replaced.
+
+Verified: A (10k baseline / 11k peak) → B (5k/5k) → A restores exactly, on ONE database; same login on different servers isolated; different currency isolated; drawdown veto not inherited across switches and persisting after reconnect; restarts; concurrent creation; corrupted records; legacy migration.
+
+## 8. Approval security (hardened, regression-covered)
+
+SHA-256 canonical payload hash; 128-bit one-time opaque token; single-use within a SQLite immediate transaction (a concurrent-consumer race test proves exactly one winner); expiry; constant-time comparisons; tampered payloads audited and rejected; legacy database migration fails closed (`tests/test_store_approval.py`).
+
+Telegram callback authorization (this cycle): chat id + user id enforcement extracted into a pure decision (`telegram_bot._classify_callback`), strict callback-data parsing, and a synchronous per-update path that is unit-tested offline. Unauthorized chat/user, missing identity fields and malformed data fail closed and emit audit events (`telegram_callback_rejected` / `telegram_callback_invalid`) via an injected audit sink wired to the store audit in `main.py`; audit payloads never contain tokens (`tests/test_telegram_authorization.py`).
 
 ## 9. Backtest realism
 
@@ -75,15 +104,25 @@ All with minimum-sample gates so no statistic is published on thin evidence (`te
 
 ## 14. Test and CI evidence
 
-- Offline suite: **165 tests**, all passing locally before every push (Python 3.12, pandas 2.2, pydantic 2.12).
-- CI: `.github/workflows/tests.yml` runs `python -m pytest -q` on `windows-latest` Python 3.11 for every push to the branch and every PR. Intermediate failures (approval SQL corruption, veto parameter name, one flaky wall-clock test) were root-caused, fixed and covered by regression tests; see the commit history for the fix commits.
-- Two incidents introduced by remote-push corruption were detected by re-running the suite on the pushed tree and fixed immediately (`a4a41fc`, `6f593f9`).
+- Offline suite: **207 tests**, all passing locally before every push (Python 3.12, pandas 2.2, pydantic 2.12) — 165 pre-fix + 42 new regressions (account isolation 15, D1/W1 continuity 18, Telegram authorization 8, concurrent approval 1).
+- CI: `.github/workflows/tests.yml` runs `python -m pytest -q` on `windows-latest` Python 3.11 for every push to the branch and every PR. Run #99 was the last known success for the pre-fix commit `4d59dad`; the fix commits trigger fresh runs verified against the exact pushed head.
+- Push-corruption incidents during THIS cycle: one commit transcribed the approvals INSERT with four placeholders against seven bound parameters; caught by blob-SHA comparison of the pushed tree against the local suite tree and fixed immediately. Earlier-cycle incidents remain documented (`a4a41fc`, `6f593f9`).
+
+## 15. Fix-cycle ledger (this delivery)
+
+| Defect | Severity | Fix | Evidence |
+|---|---|---|---|
+| Daily baseline / equity peak not isolated per MT5 account | P1 — capital protection | `AccountIdentity` contract + account-scoped v2 tables + identity-validated RiskManager + fail-closed migration | `tests/test_account_isolation.py` (15 tests) |
+| D1/W1 continuity accepted any multiple-of-timeframe gap | P1 — data integrity | Session-rule validation (weekend + configured holidays), broker-offset grids, DST flags, holiday-aware freshness | `tests/test_d1_w1_continuity.py` (18 tests) |
+| Unauthorized/invalid Telegram callbacks not audited; authorization hard to test | P2 — security audit | Pure authorization decision + audit sink (no tokens in payloads) | `tests/test_telegram_authorization.py` (8 tests) + concurrent-race test |
+
+Status classifications: **VERIFIED** — the three defect fixes above with offline regression evidence and CI on the pushed head; **IMPLEMENTED** — everything in sections 3–13 (code + offline tests, no runtime evidence against a live broker); **NOT VERIFIED** — MT5 terminal behaviour (timestamp conventions, symbol specifics, demo orders), Telegram delivery in the user's environment, Ollama/OpenAI providers, demo forward-execution; **BLOCKED** — live/real-money trading and autonomous execution (out of scope by the non-negotiable defaults).
 
 ## Deliverable inventory
 
 Modules (new): `timezones.py`, `features.py`, `strategies/` (package), `walkforward.py`, `montecarlo.py`, `time_machine.py`, `performance.py`, `llm_router.py`, `news.py`, `dashboard.py`, `messages.py`.
-Modules (extended): `market_data_engine.py`, `engine.py`, `execution.py`, `store.py`, `committee.py`, `main.py`, `fib.py`, `run_backtest.py`, `settings.py/.yaml`, `.env.example`, `.gitignore`, `README.md`.
-Tests (new suites): timezones, market-data integrity, features, strategies, risk baseline, lifecycle, research, router/news, dashboard/messages, main integration.
+Modules (extended): `market_data_engine.py`, `engine.py`, `execution.py`, `store.py`, `contracts.py`, `telegram_bot.py`, `committee.py`, `main.py`, `fib.py`, `run_backtest.py`, `settings.py/.yaml`, `.env.example`, `.gitignore`, `README.md`.
+Tests (new suites): timezones, market-data integrity, features, strategies, risk baseline, account isolation, D1/W1 continuity, Telegram authorization, lifecycle, research, router/news, dashboard/messages, main integration.
 Docs: ARCHITECTURE, INSTALL_WINDOWS, OLLAMA_SETUP, MT5_SETUP, TELEGRAM_SETUP, SECURITY, STRATEGIES, BACKTESTING, TESTING, TROUBLESHOOTING, DEMO_MANUAL, ENV_VARS, this delivery report, and the refreshed architecture audit.
 
 ## Known limitations (unchanged boundaries)
