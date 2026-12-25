@@ -43,7 +43,9 @@ def manager():
     cfg = SimpleNamespace(
         symbol="XAUUSD",
         magic_number=20251218,
+        server_utc_offset_hours=2,
         max_daily_loss_pct=2.0,
+        max_drawdown_pct=5.0,
         max_open_positions=1,
         max_trades_per_day=5,
     )

@@ -20,6 +20,7 @@ class Settings(BaseModel):
     autonomous_enabled: bool = False
     demo_only: bool = True
     max_daily_loss_pct: float = Field(default=2.0, gt=0, le=10)
+    max_drawdown_pct: float = Field(default=5.0, gt=0, le=50)
     max_open_positions: int = Field(default=1, ge=1)
     max_trades_per_day: int = Field(default=5, ge=1)
     approval_ttl_seconds: int = Field(default=90, ge=15, le=900)

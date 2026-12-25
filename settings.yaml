@@ -15,6 +15,7 @@ kill_switch: true
 autonomous_enabled: false
 demo_only: true
 max_daily_loss_pct: 2.0
+max_drawdown_pct: 5.0
 max_open_positions: 1
 max_trades_per_day: 5
 approval_ttl_seconds: 90

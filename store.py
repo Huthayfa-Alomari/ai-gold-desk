@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import sqlite3
 import secrets
 import time
@@ -32,6 +33,10 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS audit(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL NOT NULL,
                 event TEXT NOT NULL, payload_json TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS daily_baseline(
+                day TEXT PRIMARY KEY, equity REAL NOT NULL, created_at REAL NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS equity_state(
+                key TEXT PRIMARY KEY, value REAL NOT NULL)""")
 
     @contextmanager
     def _connect(self):
@@ -121,7 +126,7 @@ class Store:
                 else:
                     cur = db.execute(
                         "UPDATE approvals SET status=?, decided_by=?, decided_at=? "
-                        "WHERE approval_id=? AND status='PENDING' AND expires_at>?",
+                        "WHERE approval_id=? AND status='PENDING' AND expires_at>eload?>",
                         (decision, actor, now, approval_id, now),
                     )
                     if cur.rowcount != 1:
@@ -159,6 +164,36 @@ class Store:
         with self._connect() as db:
             db.execute("INSERT INTO audit(created_at,event,payload_json) VALUES(?,?,?)",
                        (time.time(), event, json.dumps(payload, ensure_ascii=False, default=str)))
+
+    def get_or_create_baseline(self, day_key: str, equity: float) -> float:
+        """Start-of-day equity baseline; the first check of a broker day fixes it,
+        and restarts on the same day reuse the stored value (recovery semantics)."""
+        if not (isinstance(equity, float) and math.isfinite(equity)) or equity <= 0:
+            raise ValueError("baseline equity must be a positive finite number")
+        with self._connect() as db:
+            row = db.execute("SELECT equity FROM daily_baseline WHERE day=?", (day_key,)).fetchone()
+            if row is not None:
+                return float(row["equity"])
+            db.execute("INSERT INTO daily_baseline(day, equity, created_at) VALUES(?,?,?)",
+                       (day_key, float(equity), time.time()))
+        return float(equity)
+
+    def peak_equity(self, equity: float) -> float:
+        """Persistent equity high-water mark used for maximum-drawdown control."""
+        if not (isinstance(equity, float) and math.isfinite(equity)) or equity <= 0:
+            raise ValueError("equity must be a positive finite number")
+        with self._connect() as db:
+            row = db.execute("SELECT value FROM equity_state WHERE key='peak'").fetchone()
+            if row is None:
+                db.execute("INSERT INTO equity_state(key, value) VALUES('peak', ?)",
+                           (float(equity),))
+                return float(equity)
+            peak = float(row["value"])
+            if equity > peak:
+                db.execute("INSERT OR REPLACE INTO equity_state(key, value) VALUES('peak', ?)",
+                           (float(equity),))
+                peak = float(equity)
+        return peak
 
     def recent_events(self, limit: int = 100):
         with self._connect() as db:

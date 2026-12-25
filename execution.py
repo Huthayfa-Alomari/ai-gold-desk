@@ -4,13 +4,14 @@ import math
 import time
 from datetime import datetime, timezone
 from market_data_engine import mt5
+from timezones import broker_day_key, broker_day_start_utc
 
 class RiskRejected(RuntimeError):
     pass
 
 class RiskManager:
-    def __init__(self, cfg, market_data):
-        self.cfg, self.data = cfg, market_data
+    def __init__(self, cfg, market_data, store=None):
+        self.cfg, self.data, self.store = cfg, market_data, store
 
     def _account(self, require_demo=False):
         account = mt5.account_info()
@@ -23,8 +24,18 @@ class RiskManager:
 
     def _daily_limits(self, account):
         now = datetime.now(timezone.utc)
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        deals = mt5.history_deals_get(start, now)
+        # Daily counters and the loss baseline roll at BROKER midnight, not UTC midnight.
+        day_key = broker_day_key(now, self.cfg.server_utc_offset_hours)
+        day_start = broker_day_start_utc(now, self.cfg.server_utc_offset_hours)
+        baseline_equity = (
+            self.store.get_or_create_baseline(day_key, float(account.equity))
+            if self.store is not None else float(account.equity)
+        )
+        peak = (
+            self.store.peak_equity(float(account.equity))
+            if self.store is not None else float(account.equity)
+        )
+        deals = mt5.history_deals_get(day_start, now)
         if deals is None:
             raise RiskRejected("Daily deal history unavailable; fail-closed")
         positions = mt5.positions_get(symbol=self.cfg.symbol)
@@ -61,11 +72,19 @@ class RiskManager:
         equity = float(account.equity)
         if not math.isfinite(daily_pnl) or not math.isfinite(equity) or equity <= 0:
             raise RiskRejected("Daily P/L or account equity is invalid; fail-closed")
-        loss_limit = equity * self.cfg.max_daily_loss_pct / 100
-        if daily_pnl <= -loss_limit:
+        equity_loss = baseline_equity - equity          # account-level day loss
+        effective_loss = max(-daily_pnl, equity_loss)    # conservative: either signal
+        loss_limit = baseline_equity * self.cfg.max_daily_loss_pct / 100
+        if effective_loss >= loss_limit:
             raise RiskRejected(
                 f"Daily loss limit reached (realized={realized_pnl:.2f}, "
-                f"floating={floating_pnl:.2f}, total={daily_pnl:.2f})"
+                f"floating={floating_pnl:.2f}, total={daily_pnl:.2f}, "
+                f"baseline={baseline_equity:.2f}, equity_loss={equity_loss:.2f})"
+            )
+        if equity < peak * (1 - self.cfg.max_drawdown_pct / 100):
+            raise RiskRejected(
+                f"Max drawdown breached: equity={equity:.2f} below "
+                f"({peak:.2f} - {self.cfg.max_drawdown_pct:.1f}%)"
             )
 
         # Count unique positions opened today, not deal rows: partial closes
