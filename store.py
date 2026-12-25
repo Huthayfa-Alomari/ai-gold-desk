@@ -103,7 +103,7 @@ class Store:
         with self._connect() as db:
             db.execute(
                 "INSERT INTO approvals(approval_id,payload_json,created_at,expires_at,status,decided_by,decided_at,proposal_hash,approval_token) "
-                "VALUES(?,?,?, 'PENDING', NULL, NULL, ?, ?)",
+                "VALUES(?,?,?,?, 'PENDING', NULL, NULL, ?, ?)",
                 (approval_id, json.dumps(payload, ensure_ascii=False, allow_nan=False),
                  now, now + ttl, proposal_hash, approval_token),
             )
