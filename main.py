@@ -1,209 +1,460 @@
-"""Gold signal desk on top of TradingAgents v0.7.1. Sends signals only, never orders.
-Needs: Windows + open MT5 terminal. Run: python main.py
+"""AI Gold Desk: collaborative committee, Telegram approvals and guarded MT5 execution.
+
+Orchestration order per meeting cycle:
+1. News-calendar gate (fail-closed) and live-quote verification.
+2. Closed-candle fetch for all eight timeframes with multi-timeframe
+   synchronization validation.
+3. Feature extraction (structure, sessions, liquidity, FVG, fib) plus the two
+   plugin strategies, assembled as research evidence for the committee.
+4. Eight-specialist committee debate with Red Team veto and CTO verdict.
+5. Independent code risk manager (daily baseline, drawdown, spread, RR) with
+   proposal-to-plan binding.
+6. Mode dispatch: signal_only / semi_auto (Telegram approval) / autonomous
+   (blocked by default). A read-only HTML dashboard is refreshed every cycle.
 """
-import csv, json, logging, math, os, time
-from datetime import datetime, timedelta, timezone
+from __future__ import annotations
+import json
+import logging
+import os
+import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
 
 from dotenv import load_dotenv
+
+from committee import run_committee
+from contracts import FinalDecision, RiskDecision, validate_proposal_plan_binding
+from dashboard import write_dashboard
+from features import fvg_zones, fib_features, session_stats, structure_state
+from market_data_engine import DataError, MarketData, TIMEFRAMES, mt5, validate_mtf_sync
+from messages import daily_summary, expiry_notice, health_alert
+from news import CalendarError, ManualFileCalendar
+from scanner import build_market_snapshot, facts
+from execution import ExecutionGateway, RiskManager, RiskRejected
+from settings import load
+from store import Store
+from strategies import build_default_strategies
+from strategies.base import StrategyContext
+from telegram_bot import TelegramBot
+from timezones import broker_day_key, broker_day_start_utc
+
 load_dotenv()
-
-import MetaTrader5 as mt5
-import pandas as pd
-import requests
-from pydantic import BaseModel, Field
-from tradingagents.default_config import DEFAULT_CONFIG
-from tradingagents.graph.trading_graph import TradingAgentsGraph
-from tradingagents.llm_clients.factory import create_tier_client
-from config.settings import load
-from database.store import Store
-from market_data.engine import TIMEFRAMES, DataError, MarketData
-
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 CFG = load()
-SYMBOL, RISK_PCT, MAX_LOT = CFG.symbol, CFG.risk_pct, CFG.max_lot
-MAX_SPREAD, BLACKOUT_MIN = CFG.max_spread_points, CFG.blackout_minutes
+SYMBOL = CFG.symbol
 DATA = MarketData(CFG)
-CONFIG = DEFAULT_CONFIG.copy()
+STORE = Store()
+TELEGRAM = TelegramBot(audit=STORE.append_event)
+RISK = RiskManager(CFG, DATA, STORE)
+GATEWAY = ExecutionGateway(CFG, RISK, STORE, TELEGRAM)
+CALENDAR = ManualFileCalendar("events.txt")
+STRATEGIES = build_default_strategies()
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "tradingagents").lower()
+DASHBOARD_PATH = Path(os.getenv("DASHBOARD_PATH", "dashboard.html"))
+DASHBOARD_STATE: dict = {}
+HEALTH_FAILURES = 0
+LAST_SUMMARY_DAY: str | None = None
 
-class View(BaseModel):
-    direction: Literal["BUY", "SELL", "NONE"]
-    confidence: int = Field(ge=0, le=100)
-    reason: str = Field(description="Two sentences, in Arabic")
 
-class Verdict(View):
-    stop_loss: float = Field(description="Price; 0 if NONE")
-    take_profit: float = Field(description="Price; 0 if NONE")
+def near_news(now: datetime):
+    """Manual high-impact calendar; fail closed if absent, malformed or stale."""
+    try:
+        return CALENDAR.risk_window(now, CFG.blackout_minutes)
+    except CalendarError as exc:
+        return str(exc)
 
-# ---------- indicators ----------
-def facts(df):
-    h, l, o, c = df.high, df.low, df.open, df.close
-    prev = c.shift()
-    atr = pd.concat([h - l, (h - prev).abs(), (l - prev).abs()], axis=1).max(axis=1).rolling(14).mean()
-    mid, sd = c.rolling(20).mean(), c.rolling(20).std()
-    # fractal swings: confirmed only after 2 later candles
-    sh = h.iloc[:-2][h.iloc[:-2] == h.rolling(5, center=True).max().iloc[:-2]]
-    sl = l.iloc[:-2][l.iloc[:-2] == l.rolling(5, center=True).min().iloc[:-2]]
-    fvg = []
-    for i in range(len(df) - 30, len(df)):
-        if l[i] > h[i - 2] and l[i:].min() > h[i - 2]:
-            fvg.append(("bull", round(h[i - 2], 2), round(l[i], 2)))
-        if h[i] < l[i - 2] and h[i:].max() < l[i - 2]:
-            fvg.append(("bear", round(h[i], 2), round(l[i - 2], 2)))
-    rng = max(h.iloc[-1] - l.iloc[-1], 1e-9)
-    f = lambda x: round(float(x), 2)
-    return {
-        "trend": {"close": f(c.iloc[-1]), "ema50": f(c.ewm(span=50).mean().iloc[-1]),
-                  "ema200": f(c.ewm(span=200).mean().iloc[-1]), "atr": f(atr.iloc[-1]),
-                  "donchian_high": f(h.iloc[-21:-1].max()), "donchian_low": f(l.iloc[-21:-1].min())},
-        "smc": {"close": f(c.iloc[-1]), "swing_highs": [f(x) for x in sh.tail(4)],
-                "swing_lows": [f(x) for x in sl.tail(4)],
-                "closed_above_last_swing_high": bool(c.iloc[-1] > sh.iloc[-1]),
-                "closed_below_last_swing_low": bool(c.iloc[-1] < sl.iloc[-1]),
-                "unfilled_fvg": fvg[-4:]},
-        "reversion": {"close": f(c.iloc[-1]), "bb_upper": f(mid.iloc[-1] + 2 * sd.iloc[-1]),
-                      "bb_mid": f(mid.iloc[-1]), "bb_lower": f(mid.iloc[-1] - 2 * sd.iloc[-1]),
-                      "upper_wick_pct": round((h.iloc[-1] - max(o.iloc[-1], c.iloc[-1])) / rng * 100),
-                      "lower_wick_pct": round((min(o.iloc[-1], c.iloc[-1]) - l.iloc[-1]) / rng * 100)},
-    }
 
-# ---------- agents ----------
-SCHOOLS = {
-    "smc": "SMC/ICT: structure, BOS/CHoCH, FVG, liquidity. W1/D1/H4 bias, H1/M30/M15 setup, M5/M1 confirmation.",
-    "trend": "Trend following and Donchian breakout, filtered by volatility.",
-    "reversion": "Bollinger mean reversion with wick rejection, only with the higher timeframe trend.",
-}
-
-def ask(llm, schema, prompt):
-    return llm.with_structured_output(schema).invoke(prompt)
-
-def macro_view(day):
-    """TradingAgents news desk + bull/bear + risk debate. Cached once per day."""
+def macro_view(day: str) -> dict:
     cache = Path(f"macro_{day}.json")
     if cache.exists():
-        return json.loads(cache.read_text(encoding="utf-8"))
-    graph = TradingAgentsGraph(selected_analysts=("news",), config=CONFIG)
-    state, rating = graph.propagate("XAUUSD", day)
-    out = {"rating": str(rating), "decision": str(state.get("final_trade_decision", ""))[:3000]}
-    cache.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
-    return out
-
-# ---------- code-only risk guard ----------
-def near_news(now):
-    """None only if the calendar is present, readable, up to date and quiet."""
-    try:
-        lines = Path("events.txt").read_text(encoding="utf-8-sig").splitlines()
-        events = [(datetime.strptime(x[:16], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc), x[17:])
-                  for x in lines if x.strip() and not x.startswith("#")]
-    except (OSError, ValueError) as e:
-        return f"NO TRADE: تقويم الأخبار غير متاح ({type(e).__name__})"
-    if not any(t > now for t, _ in events):
-        return "NO TRADE: تقويم الأخبار قديم، ما فيه أي حدث قادم"
-    for t, name in events:
-        if abs(now - t) <= timedelta(minutes=BLACKOUT_MIN):
-            return f"NO TRADE: خبر قريب {name}"
-    return None
-
-def guard(v, views, atr):
-    if v.direction == "NONE":
-        return None, "القاضي: ولا إشي"
-    if sum(x.direction == v.direction for x in views.values()) < 2:
-        return None, "أقل من مدرستين متفقين"
-    info = mt5.symbol_info(SYMBOL)
-    if info is None or mt5.account_info() is None:
-        return None, "مواصفات الرمز أو الحساب غير متاحة"
-    try:
-        tick = DATA.tick()
-    except DataError as e:
-        return None, str(e)
-    spread = (tick.ask - tick.bid) / info.point
-    if spread > MAX_SPREAD:
-        return None, f"السبريد عالي: {spread:.0f}"
-    buy = v.direction == "BUY"
-    entry = tick.ask if buy else tick.bid
-    sign = 1 if buy else -1
-    risk, reward = (entry - v.stop_loss) * sign, (v.take_profit - entry) * sign
-    if risk <= 0 or reward <= 0:
-        return None, "SL/TP بالجهة الغلط"
-    if not 0.8 * atr <= risk <= 3 * atr:
-        return None, "مسافة الـSL خارج 0.8 إلى 3 ATR"
-    if reward / risk < 1.5:
-        return None, "العائد للمخاطرة أقل من 1.5"
-    kind = mt5.ORDER_TYPE_BUY if buy else mt5.ORDER_TYPE_SELL
-    loss = mt5.order_calc_profit(kind, SYMBOL, 1.0, entry, v.stop_loss)
-    if not loss:
-        return None, "تعذر حساب الخسارة من البروكر"
-    raw = mt5.account_info().equity * RISK_PCT / 100 / abs(loss)
-    lot = round(math.floor(min(raw, MAX_LOT) / info.volume_step) * info.volume_step, 2)
-    if lot < info.volume_min:
-        return None, "اللوت المطلوب أقل من الحد الأدنى"
-    return {"side": v.direction, "entry": entry, "sl": v.stop_loss, "tp": v.take_profit, "lot": lot}, "مقبولة"
-
-def telegram(text):
-    token, chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
-    if token and chat:
         try:
-            requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                          data={"chat_id": chat, "text": text}, timeout=15).raise_for_status()
-        except requests.RequestException as e:
-            print("Telegram failed:", type(e).__name__)
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            if cached.get("available"):
+                return cached
+        except (OSError, json.JSONDecodeError):
+            cache.unlink(missing_ok=True)
+    try:
+        from tradingagents.default_config import DEFAULT_CONFIG
+        from tradingagents.graph.trading_graph import TradingAgentsGraph
+        graph = TradingAgentsGraph(selected_analysts=("news",), config=DEFAULT_CONFIG.copy())
+        state, rating = graph.propagate("XAUUSD", day)
+        result = {"available": True, "rating": str(rating),
+                  "decision": str(state.get("final_trade_decision", ""))[:2500]}
+        cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        return result
+    except Exception as exc:
+        logging.exception("Macro/news analyst failed")
+        return {"available": False, "rating": "UNAVAILABLE", "error": type(exc).__name__}
 
-# ---------- one meeting ----------
-def meeting():
+
+def llm_clients():
+    """LLM tier clients: local Ollama router or the TradingAgents provider."""
+    if LLM_PROVIDER in {"ollama", "router"}:
+        from llm_router import ModelRouter
+        router = ModelRouter()
+        return router.client("quick"), router.client("deep")
+    from tradingagents.default_config import DEFAULT_CONFIG
+    from tradingagents.llm_clients.factory import create_tier_client
+    cfg = DEFAULT_CONFIG.copy()
+    return create_tier_client(cfg, "quick").get_llm(), create_tier_client(cfg, "deep").get_llm()
+
+
+def committee_summary(result: dict) -> str:
+    verdict, first, revised = result["verdict"], result["initial"], result["debate"]
+    final = result.get("final_decision") or {}
+    direction = final.get("decision", verdict["direction"])
+    rationale = final.get("rationale", verdict["rationale"])
+    lines = [
+        f"{role}: {first[role]['direction']}({first[role]['confidence']}%) → "
+        f"{revised[role]['direction']}({revised[role]['confidence']}%)"
+        for role in first
+    ]
+    red = result["red_team"]
+    return (
+        f"لجنة الذهب — {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC\n"
+        + "\n".join(lines)
+        + f"\nRed Team block: {red['should_block']}\n"
+        + f"الخلاصة: {direction} | ثقة {verdict['confidence']}%\n"
+        + rationale[:1200]
+        + (f"\nاعتراضات: {verdict['dissent'][:600]}" if verdict.get("dissent") else "")
+    )
+
+
+def update_dashboard(**partial) -> None:
+    """Merge partial state and refresh the read-only dashboard file."""
+    DASHBOARD_STATE.update(partial)
+    DASHBOARD_STATE.setdefault("risk", {}).update({
+        "mode": CFG.mode, "dry_run": CFG.dry_run, "kill_switch": CFG.kill_switch,
+        "pending_approvals": STORE.pending_count(),
+        "max_daily_loss_pct": CFG.max_daily_loss_pct,
+        "max_drawdown_pct": CFG.max_drawdown_pct,
+    })
+    DASHBOARD_STATE["health"] = {
+        "mt5": "connected" if DATA.connected else "disconnected",
+        "telegram": "configured" if TELEGRAM.configured else "not configured",
+        "llm": LLM_PROVIDER,
+        "last_error": DASHBOARD_STATE.get("last_error", "none"),
+    }
+    try:
+        write_dashboard(DASHBOARD_PATH, DASHBOARD_STATE)
+    except OSError as exc:
+        logging.warning("Dashboard refresh failed: %s", exc)
+
+
+def _telegram_callback(action: str, approval_id: str, actor: str, approval_token: str) -> None:
+    decision = "APPROVED" if action == "approve" else "REJECTED"
+    saved = STORE.decide_approval(approval_id, decision, actor, approval_token)
+    if saved is None:
+        TELEGRAM.send_text(f"الطلب {approval_id} منتهي أو سبق استخدامه. لن يتم تنفيذ أي أمر.")
+        return
+    if decision == "REJECTED":
+        TELEGRAM.send_text(f"تم رفض الإشارة {approval_id}. لم يتم إرسال أمر.")
+        return
+    try:
+        result = GATEWAY.execute(saved["payload"], approved=True)
+        TELEGRAM.send_text(f"تم تسجيل الموافقة للإشارة {approval_id}.\n{result}")
+    except (RiskRejected, DataError, RuntimeError) as exc:
+        STORE.append_event("approval_execution_blocked", {"approval_id": approval_id, "reason": str(exc)})
+        TELEGRAM.send_text(f"تم تسجيل الموافقة، لكن فحص المخاطر منع التنفيذ:\n{exc}")
+
+
+def _research_evidence(frames: dict, now: datetime) -> dict:
+    """Feature + strategy evidence handed to the committee's quant school."""
+    m15, h1, h4 = frames.get("M15"), frames.get("H1"), frames.get("H4")
+    evidence: dict = {"generated_at": now.isoformat(timespec="seconds")}
+    if h1 is not None:
+        evidence["structure_h1"] = structure_state(h1)
+    if m15 is not None:
+        evidence["structure_m15"] = structure_state(m15)
+        evidence["sessions"] = session_stats(m15, CFG.server_utc_offset_hours)
+        evidence["fvg_m15"] = fvg_zones(m15)
+        if h4 is not None:
+            evidence["fib_m15"] = fib_features(m15, h4)
+    ctx = StrategyContext(now=now, server_utc_offset_hours=CFG.server_utc_offset_hours)
+    signals = []
+    for name, strategy in STRATEGIES.items():
+        signal = strategy.evaluate(ctx, frames)
+        if signal is not None:
+            signals.append({"strategy": name, "side": signal.side,
+                            "entry": signal.entry, "stop_loss": signal.stop_loss,
+                            "take_profits": list(signal.take_profits),
+                            "zone_alert": signal.zone_alert,
+                            "reason": signal.reason})
+    evidence["strategy_signals"] = signals
+    return evidence
+
+
+def meeting() -> bool:
     now = datetime.now(timezone.utc)
     blocked = near_news(now)
     if blocked:
-        print(blocked)
-        return
-    DATA.tick()  # fail before spending on LLM calls
-    data = {tf: facts(DATA.candles(tf)) for tf in TIMEFRAMES}
-    for tf, d in data.items():
-        higher = {h: data[h]["trend"] for h in ("D1", "H4") if h != tf}
-        d["reversion"]["higher_tf_trend"] = higher
-    quick = create_tier_client(CONFIG, "quick").get_llm()
-    deep = create_tier_client(CONFIG, "deep").get_llm()
-    views = {k: ask(quick, View, f"You analyse gold using only this school: {rule}\n"
-                    f"Use only these numbers. NONE is a valid answer.\n"
-                    f"{json.dumps({tf: d[k] for tf, d in data.items()})}")
-             for k, rule in SCHOOLS.items()}
+        logging.warning(blocked)
+        update_dashboard(news_blocked=True, news_status=blocked,
+                         generated_at=now.isoformat(timespec="seconds"))
+        if TELEGRAM.configured:
+            TELEGRAM.send_text(blocked)
+        STORE.append_event("calendar_block", {"reason": blocked})
+        return True
+
+    DATA.tick()  # verify live quote before paying for LLM calls
+    frames = {tf: DATA.candles(tf) for tf in TIMEFRAMES}
+    try:
+        validate_mtf_sync({tf: int(frame.time.iloc[-1]) for tf, frame in frames.items()})
+    except DataError as exc:
+        message = f"NO TRADE: multi-timeframe data unsynchronized ({exc})"
+        logging.error(message)
+        STORE.append_event("mtf_sync_block", {"reason": str(exc)})
+        if TELEGRAM.configured:
+            TELEGRAM.send_text(message)
+        return True
+
+    market = {tf: facts(frame) for tf, frame in frames.items()}
+    research = _research_evidence(frames, now)
     macro = macro_view(now.strftime("%Y-%m-%d"))
-    case = json.dumps({"schools": {k: v.model_dump() for k, v in views.items()},
-                       "macro": macro, "H1": data["H1"], "M15": data["M15"]}, ensure_ascii=False)
-    critic = deep.invoke(f"Argue why a gold trade now would be wrong. Be specific.\n{case}").content
-    verdict = ask(deep, Verdict, "You are the head of the desk. Weigh the schools, macro and critic. "
-                  "Prefer NONE when unclear. SL 0.8-3 H1 ATR, reward/risk >= 1.5.\n"
-                  f"{case}\nCRITIC: {critic}")
-    signal, why = guard(verdict, views, data["H1"]["trend"]["atr"])
-    votes = " | ".join(f"{k}: {v.direction}" for k, v in views.items())
-    msg = f"الذهب {now:%Y-%m-%d %H:%M} UTC\n{votes}\nالماكرو: {macro['rating']}\n{why}\n{verdict.reason}"
-    if signal:
-        msg += "\n{side} {lot} lot @ {entry}\nSL {sl}  TP {tp}".format(**signal)
-    print(msg)
-    telegram(msg)
-    new = not Path("signals.csv").exists()
-    with open("signals.csv", "a", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        if new:
-            w.writerow(["utc", "verdict", "result", "lot", "entry", "sl", "tp"])
-        s = signal or {}
-        w.writerow([now.isoformat(), verdict.direction, why] + [s.get(k) for k in ("lot", "entry", "sl", "tp")])
+    if not macro.get("available"):
+        message = "NO TRADE: macro/news analyst unavailable; no execution allowed."
+        logging.warning(message)
+        update_dashboard(news_status=message, generated_at=now.isoformat(timespec="seconds"))
+        if TELEGRAM.configured:
+            TELEGRAM.send_text(message)
+        STORE.append_event("macro_block", {"macro": macro})
+        return True
 
-def run_once(store):
+    try:
+        market_snapshot = build_market_snapshot(
+            market, macro, symbol=SYMBOL, as_of=now
+        )
+    except (TypeError, ValueError) as exc:
+        message = f"NO TRADE: market snapshot contract failed ({type(exc).__name__})"
+        logging.error(message)
+        STORE.append_event("market_snapshot_block", {"reason": str(exc)})
+        if TELEGRAM.configured:
+            TELEGRAM.send_text(message)
+        return True
+
+    quick, deep = llm_clients()
+    result = run_committee(market, macro, quick, deep, research=research)
+    result["market_snapshot"] = market_snapshot
+    message = committee_summary(result)
+    verdict = result["verdict"]
+    final_decision = FinalDecision.model_validate(result["final_decision"])
+    STORE.append_event("committee_meeting", result)
+    STORE.append_event("final_decision", final_decision.model_dump(mode="json"))
+
+    # Dashboard: agents, decision, structure and liquidity from the evidence.
+    sessions = research.get("sessions") or {}
+    prior_day = sessions.get("prior_day") or {}
+    asia = sessions.get("asia_session") or {}
+    h1_structure = research.get("structure_h1") or {}
+    fib_evidence = research.get("fib_m15") or {}
+    update_dashboard(
+        generated_at=now.isoformat(timespec="seconds"),
+        market={"symbol": SYMBOL,
+                "last_closed_bar": datetime.fromtimestamp(
+                    int(frames["H1"].time.iloc[-1]) - CFG.server_utc_offset_hours * 3600,
+                    tz=timezone.utc).isoformat(timespec="minutes"),
+                "atr_h1": market["H1"]["trend"]["atr14"]},
+        structure={"trend": h1_structure.get("trend"),
+                   "premium_discount": None,
+                   "liquidity": {"pdh": prior_day.get("high"),
+                                  "pdl": prior_day.get("low"),
+                                  "asia_high": asia.get("high"),
+                                  "asia_low": asia.get("low")}},
+        fib_zones=[{"side": fib_evidence.get("side"),
+                    "entry": (fib_evidence.get("entries") or [None])[0],
+                    "description": "golden pocket zone"}]
+        if fib_evidence.get("valid") else [],
+        fvg_zones=research.get("fvg_m15") or [],
+        news_status="سليم",
+        agents=[{"agent": role, "direction": row["direction"],
+                 "confidence": row["confidence"]}
+                for role, row in result["initial"].items()],
+        decision={"decision": final_decision.decision,
+                  "confidence": final_decision.confidence,
+                  "red_team_blocked": final_decision.red_team_blocked,
+                  "risk_approved": final_decision.risk_approved,
+                  "rationale": final_decision.rationale},
+    )
+
+    # The typed decision contract is the orchestrator's executable gate.
+    if final_decision.decision not in {"BUY", "SELL"} or final_decision.proposal is None:
+        reason = (
+            "Red Team blocked setup" if final_decision.red_team_blocked
+            else "Committee abstained or proposal failed validation"
+        )
+        if TELEGRAM.configured:
+            TELEGRAM.send_text(message + f"\nNO TRADE — {reason}")
+        logging.info("NO TRADE — %s", reason)
+        return True
+
+    try:
+        atr = float(market["H1"]["trend"]["atr14"])
+        plan = RISK.build_plan(verdict, atr)
+        validate_proposal_plan_binding(
+            final_decision.proposal,
+            plan,
+            max_entry_drift_atr=CFG.max_entry_drift_atr,
+        )
+    except (RiskRejected, DataError, TypeError, ValueError) as exc:
+        risk_decision = RiskDecision(
+            approved=False, reasons=[str(exc)[:500]], checked_at=datetime.now(timezone.utc)
+        )
+        rejected_data = final_decision.model_dump(mode="python")
+        rejected_data.update({
+            "decision": "WAIT",
+            "risk_approved": False,
+            "rationale": f"Risk Manager veto: {exc}",
+        })
+        rejected_final = FinalDecision.model_validate(rejected_data)
+        STORE.append_event("risk_decision", risk_decision.model_dump(mode="json"))
+        STORE.append_event("final_decision", rejected_final.model_dump(mode="json"))
+        logging.warning("Risk Manager veto: %s", exc)
+        STORE.append_event("risk_veto", {"reason": str(exc), "verdict": verdict})
+        if TELEGRAM.configured:
+            TELEGRAM.send_text(message + f"\nNO TRADE — Risk Manager veto: {exc}")
+        return True
+
+    risk_decision = RiskDecision(
+        approved=True,
+        reasons=["risk_limits_passed"],
+        risk_cash=float(plan["risk_cash"]),
+        risk_pct=float(plan["risk_pct"]),
+        approved_volume=float(plan["volume"]),
+        checked_at=datetime.now(timezone.utc),
+    )
+    approved_data = final_decision.model_dump(mode="python")
+    approved_data["risk_approved"] = True
+    final_decision = FinalDecision.model_validate(approved_data)
+    result["final_decision"] = final_decision.model_dump(mode="json")
+    STORE.append_event("risk_decision", risk_decision.model_dump(mode="json"))
+    STORE.append_event("final_decision", result["final_decision"])
+
+    signal_id = uuid.uuid4().hex[:16]
+    plan["signal_id"] = signal_id
+    text = (
+        message + f"\n\nالخطة: {plan['direction']} {plan['volume']} lot"
+        + f"\nمرجع الدخول: {plan['entry_reference']:.3f}"
+        + f"\nSL: {plan['stop_loss']:.3f} | TP: {plan['take_profit']:.3f}"
+        + f"\nRR: {plan['rr']:.2f} | spread: {plan['spread_points']:.1f} points"
+    )
+
+    if CFG.mode == "signal_only":
+        if TELEGRAM.configured:
+            TELEGRAM.send_text(text + "\nMODE: SIGNAL ONLY — لا يتم إرسال أوامر.")
+        logging.info("Signal only: %s", signal_id)
+        return True
+
+    if CFG.mode == "autonomous":
+        if not CFG.autonomous_enabled or CFG.dry_run or CFG.kill_switch:
+            if TELEGRAM.configured:
+                TELEGRAM.send_text(text + "\nAUTONOMOUS BLOCKED — settings do not permit execution.")
+            return True
+        try:
+            outcome = GATEWAY.execute(plan, approved=False, autonomous=True)
+        except (RiskRejected, DataError, RuntimeError) as exc:
+            outcome = f"Autonomous execution blocked: {exc}"
+        if TELEGRAM.configured:
+            TELEGRAM.send_text(text + "\n" + outcome)
+        return True
+
+    if CFG.mode == "semi_auto":
+        if not TELEGRAM.configured:
+            STORE.append_event("semi_auto_blocked", {"reason": "Telegram not configured"})
+            logging.error("Semi-Auto blocked: Telegram credentials are missing")
+            return True
+        if STORE.pending_count() >= CFG.max_open_positions:
+            TELEGRAM.send_text(text + "\nلم تُرسل أزرار موافقة: يوجد طلب معلق.")
+            return True
+        approval_token = STORE.create_approval(signal_id, plan, CFG.approval_ttl_seconds)
+        try:
+            TELEGRAM.send_approval(
+                text + f"\n\nتنتهي الموافقة خلال {CFG.approval_ttl_seconds} ثانية. سيعاد فحص السعر والمخاطر.",
+                signal_id,
+                approval_token,
+            )
+        except Exception as exc:
+            STORE.append_event("telegram_approval_send_failed",
+                               {"signal_id": signal_id, "error": type(exc).__name__})
+        return True
+
+    raise RuntimeError(f"Unsupported mode: {CFG.mode}")
+
+
+def _maybe_send_daily_summary() -> None:
+    """Send the end-of-day digest once per broker day."""
+    global LAST_SUMMARY_DAY
+    now = datetime.now(timezone.utc)
+    day_key = broker_day_key(now, CFG.server_utc_offset_hours)
+    if LAST_SUMMARY_DAY == day_key:
+        return
+    day_start = broker_day_start_utc(now, CFG.server_utc_offset_hours).timestamp()
+    counts = {"meetings": 0, "no_trade_events": 0, "risk_vetoes": 0,
+               "expired_approvals": 0, "orders_sent": 0, "errors": 0}
+    for event in STORE.recent_events(300):
+        if float(event["created_at"]) < day_start:
+            continue
+        name = event["event"]
+        if name == "committee_meeting":
+            counts["meetings"] += 1
+        elif name in {"calendar_block", "macro_block", "mtf_sync_block", "market_snapshot_block"}:
+            counts["no_trade_events"] += 1
+        elif name == "risk_veto":
+            counts["risk_vetoes"] += 1
+        elif name.startswith("approval_") and name.endswith(("expired",)):
+            counts["expired_approvals"] += 1
+        elif name == "order_sent":
+            counts["orders_sent"] += 1
+    if TELEGRAM.configured:
+        TELEGRAM.send_text(daily_summary(counts))
+    LAST_SUMMARY_DAY = day_key
+
+
+def run_once() -> None:
     bar = DATA.last_bar("H1")
-    if store.claim(SYMBOL, bar, CFG.max_attempts_per_bar):
-        meeting()
-        store.done(SYMBOL, bar)
+    if not STORE.claim(SYMBOL, bar, CFG.max_attempts_per_bar):
+        return
+    if meeting():
+        STORE.done(SYMBOL, bar)
 
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+def main() -> None:
+    global HEALTH_FAILURES
     DATA.connect()
-    store = Store()
+    TELEGRAM.start(_telegram_callback)
+    logging.info("Started | symbol=%s mode=%s dry_run=%s kill_switch=%s llm_provider=%s",
+                 CFG.symbol, CFG.mode, CFG.dry_run, CFG.kill_switch, LLM_PROVIDER)
     try:
         while True:
             try:
-                run_once(store)
-            except Exception:
-                logging.exception("Meeting failed")
-            time.sleep(60)
+                run_once()
+                HEALTH_FAILURES = 0
+            except DataError as exc:
+                HEALTH_FAILURES += 1
+                DASHBOARD_STATE["last_error"] = str(exc)
+                logging.error("Market data failure (%d consecutive): %s",
+                              HEALTH_FAILURES, exc)
+                try:
+                    DATA.reconnect()
+                except (DataError, RuntimeError) as reconnect_exc:
+                    logging.error("Reconnect failed: %s", reconnect_exc)
+                if TELEGRAM.configured and HEALTH_FAILURES in {3, 10}:
+                    TELEGRAM.send_text(health_alert(HEALTH_FAILURES, str(exc)))
+            except Exception as exc:
+                HEALTH_FAILURES += 1
+                DASHBOARD_STATE["last_error"] = str(exc)
+                logging.exception("Meeting failed; retry cap applies to this H1 bar")
+                if TELEGRAM.configured and HEALTH_FAILURES in {3, 10}:
+                    TELEGRAM.send_text(health_alert(HEALTH_FAILURES, str(exc)))
+            expired = STORE.expire_pending()
+            if expired and TELEGRAM.configured:
+                TELEGRAM.send_text(expiry_notice(expired))
+            _maybe_send_daily_summary()
+            time.sleep(15)
     finally:
+        TELEGRAM.stop()
         mt5.shutdown()
+
+
+if __name__ == "__main__":
+    main()

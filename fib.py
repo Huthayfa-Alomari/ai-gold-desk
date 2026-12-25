@@ -48,7 +48,10 @@ def last_break(df: pd.DataFrame) -> Break | None:
             last = Break(side, kind, i, swing)
     return last
 
-def find_setup(entry_tf: pd.DataFrame, higher_tf: pd.DataFrame) -> Setup | None:
+def find_setup(entry_tf: pd.DataFrame, higher_tf: pd.DataFrame, *, allow_touched: bool = False) -> Setup | None:
+    """allow_touched=True keeps a setup alive after price has tagged the first
+    entry level (zone alert / bounce confirmation use case) without invalidating
+    the 0.99 structure rule."""
     brk, bias = last_break(entry_tf), last_break(higher_tf)
     if not brk or not bias or brk.side != bias.side:
         return None
@@ -62,7 +65,7 @@ def find_setup(entry_tf: pd.DataFrame, higher_tf: pd.DataFrame) -> Setup | None:
     one, zero = (l[start], h[end]) if buy else (h[start], l[end])
     entries = tuple(float(level(zero, one, r)) for r in ENTRIES)
     after = l[end + 1:] if buy else h[end + 1:]
-    if (after.min() <= entries[0]) if buy else (after.max() >= entries[0]):
+    if not allow_touched and ((after.min() <= entries[0]) if buy else (after.max() >= entries[0])):
         return None           # first entry already touched: too late
     return Setup(brk.side, brk.kind, float(zero), float(one), entries,
                  float(level(zero, one, STOP)),
