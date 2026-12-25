@@ -6,8 +6,9 @@ from store import Store
 import pandas as pd
 
 
-def test_all_six_committee_specialists_exist():
-    assert {"smc_ict", "fibonacci", "trend", "price_action", "mean_reversion", "news_macro"} == set(SCHOOLS)
+def test_all_eight_committee_specialists_exist():
+    assert {"smc_ict", "fibonacci", "trend", "price_action", "mean_reversion",
+            "macro", "news", "quant"} == set(SCHOOLS)
 
 
 def test_safe_configuration():
