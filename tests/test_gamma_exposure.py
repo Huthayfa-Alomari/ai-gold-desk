@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from gamma_exposure import (
-    GammaDataError, Option, analyze_options, black76_gamma, black_scholes_gamma,
+    GammaDataError, Option, analyze_options, black76_gamma, black_scholes_gamma,\n    black76_price, implied_volatility_black76,
 )
 
 
@@ -93,3 +93,15 @@ def test_opposing_positions_net_at_same_strike_for_wall():
     ]
     result = analyze_options(rows, 2600, NOW)
     assert result.call_wall_strike == 2650
+
+
+def test_black76_implied_volatility_round_trip():
+    option_contract = option()
+    premium = black76_price(2600, option_contract, NOW, volatility=0.23)
+    inferred = implied_volatility_black76(premium, 2600, option_contract, NOW)
+    assert inferred == pytest.approx(0.23, abs=1e-7)
+
+
+def test_black76_implied_volatility_rejects_invalid_bounds():
+    with pytest.raises(GammaDataError, match="bounds"):
+        implied_volatility_black76(1e9, 2600, option(), NOW)
