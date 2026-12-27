@@ -1,4 +1,4 @@
-""""Multi-round AI trading committee with typed contracts and hard veto enforcement."""
+"""Multi-round AI trading committee with typed contracts and hard veto enforcement."""
 from __future__ import annotations
 
 import json
@@ -137,9 +137,9 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict |
     initial = {}
     # Round 1: independent specialist assessments, validated against shared contracts.
     for role, mandate in SCHOOLS.items():
-        prompt = (f"{mandate}\\nAnalyse XAUUSD using ONLY the evidence below. NONE is valid. "
-                  "State concrete values in evidence; separate facts from assumptions. Do not propose prices yet.\\n"
-                  f"EVIDENCE:\\n{evidence}")
+        prompt = (f"{mandate}\nAnalyse XAUUSD using ONLY the evidence below. NONE is valid. "
+                  "State concrete values in evidence; separate facts from assumptions. Do not propose prices yet.\n"
+                  f"EVIDENCE:\n{evidence}")
         raw = _dump(quick_llm.with_structured_output(AgentReport).invoke(prompt))
         initial[role] = AgentReportContract(
             agent=role,
@@ -156,22 +156,22 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict |
     debated = {}
     for role, mandate in SCHOOLS.items():
         peers = {name: report for name, report in first.items() if name != role}
-        prompt = (f"{mandate}\\nYou are in a collaborative committee debate. Inspect the other specialists' "
+        prompt = (f"{mandate}\nYou are in a collaborative committee debate. Inspect the other specialists' "
                   "actual claims, provide your strongest counterargument, answer their objections with evidence, "
                   "and revise your stance only if persuaded. Do not conform just to create consensus. "
-                  "Use NONE if uncertain.\\n"
-                  f"YOUR FIRST VIEW: {json.dumps(first[role], ensure_ascii=False)}\\n"
-                  f"PEER VIEWS: {json.dumps(peers, ensure_ascii=False)}\\n"
+                  "Use NONE if uncertain.\n"
+                  f"YOUR FIRST VIEW: {json.dumps(first[role], ensure_ascii=False)}\n"
+                  f"PEER VIEWS: {json.dumps(peers, ensure_ascii=False)}\n"
                   f"MARKET EVIDENCE: {evidence}")
         debated[role] = quick_llm.with_structured_output(DebateReport).invoke(prompt)
     second = {name: _dump(report) for name, report in debated.items()}
 
     red_prompt = ("You are the independent Red Team / devil's advocate. Find specific reasons the gold setup "
                   "will fail. Inspect first-round and revised views, contradictions, stale data and missing evidence. "
-                  "Do not support a trade unless the evidence survives scrutiny.\\n"
-                  f"FIRST VIEWS: {json.dumps(first, ensure_ascii=False)}\\n"
-                  f"REVISED VIEWS: {json.dumps(second, ensure_ascii=False)}\\n"
-                  f"MACRO: {json.dumps(macro, ensure_ascii=False)}\\n"
+                  "Do not support a trade unless the evidence survives scrutiny.\n"
+                  f"FIRST VIEWS: {json.dumps(first, ensure_ascii=False)}\n"
+                  f"REVISED VIEWS: {json.dumps(second, ensure_ascii=False)}\n"
+                  f"MACRO: {json.dumps(macro, ensure_ascii=False)}\n"
                   f"FULL RESEARCH EVIDENCE (including optional GEX): {evidence}")
     red = deep_llm.with_structured_output(RedTeamReport).invoke(red_prompt)
 
@@ -179,10 +179,10 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict |
                     "and dissent; do not count votes mechanically. Red Team must block if it finds a material "
                     "unresolved failure mode or missing critical evidence. If uncertain or news data is unavailable, "
                     "choose NONE. If NONE, set all prices to 0. Otherwise propose entry reference, stop and target "
-                    "using supplied market evidence only. The independent code risk manager may still veto you.\\n"
-                    f"FIRST VIEWS: {json.dumps(first, ensure_ascii=False)}\\n"
-                    f"DEBATE ROUND: {json.dumps(second, ensure_ascii=False)}\\n"
-                    f"RED TEAM: {json.dumps(_dump(red), ensure_ascii=False)}\\n"
+                    "using supplied market evidence only. The independent code risk manager may still veto you.\n"
+                    f"FIRST VIEWS: {json.dumps(first, ensure_ascii=False)}\n"
+                    f"DEBATE ROUND: {json.dumps(second, ensure_ascii=False)}\n"
+                    f"RED TEAM: {json.dumps(_dump(red), ensure_ascii=False)}\n"
                     f"EVIDENCE: {evidence}")
     chair_verdict = _dump(deep_llm.with_structured_output(ChairVerdict).invoke(chair_prompt))
     red_report = _dump(red)
