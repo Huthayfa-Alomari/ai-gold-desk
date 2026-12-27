@@ -1,14 +1,15 @@
 """Scenario-based options gamma exposure analytics.
 
-This module deliberately requires dealer_position for every option row.
-Open interest alone does not reveal whether dealers are long or short gamma.
-Exposure is reported in USD per 1% underlying move (spot^2 * gamma * OI * multiplier * 1%).
+For COMEX options on Gold futures, use Black-76 with the futures price as
+underlying_price. Black-Scholes is available for spot-underlying options.
+Dealer positioning must be explicit: open interest alone is not directional.
+GEX is USD exposure for a 1% move in the supplied underlying.
 """
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from math import erf, exp, log, pi, sqrt
+from math import exp, log, pi, sqrt
 from typing import Iterable, Mapping
 
 
@@ -31,6 +32,7 @@ class Option:
 @dataclass(frozen=True)
 class GammaResult:
     spot: float
+    pricing_model: str
     as_of_utc: str
     contract_count: int
     net_gex_usd_per_1pct: float
@@ -94,7 +96,7 @@ def _coerce_option(row: Option | Mapping) -> Option:
 
 
 def black_scholes_gamma(spot: float, option: Option, as_of: datetime) -> float:
-    """Return per-underlying-unit Black-Scholes gamma; calls and puts share gamma."""
+    """Black-Scholes gamma per spot-price unit for spot-underlying options."""
     if spot <= 0:
         raise GammaDataError("spot must be positive.")
     t = _year_fraction(option.expiration_utc, as_of)
@@ -107,26 +109,43 @@ def black_scholes_gamma(spot: float, option: Option, as_of: datetime) -> float:
     return exp(-option.risk_free_rate * t) * _normal_pdf(d1) / (spot * sigma * root_t)
 
 
-def _contract_gex(spot: float, option: Option, as_of: datetime) -> float:
+def black76_gamma(futures_price: float, option: Option, as_of: datetime) -> float:
+    """Black-76 gamma per futures-price unit for options on futures contracts."""
+    if futures_price <= 0:
+        raise GammaDataError("futures_price must be positive.")
+    t = _year_fraction(option.expiration_utc, as_of)
+    if t <= 0:
+        return 0.0
+    sigma = option.implied_volatility
+    root_t = sqrt(t)
+    d1 = (log(futures_price / option.strike) + 0.5 * sigma * sigma * t) / (sigma * root_t)
+    discount = exp(-option.risk_free_rate * t)
+    return discount * _normal_pdf(d1) / (futures_price * sigma * root_t)
+
+
+def _contract_gex(underlying_price: float, option: Option, as_of: datetime,
+                  pricing_model: str) -> float:
     sign = 1.0 if option.dealer_position == "long" else -1.0
-    gamma = black_scholes_gamma(spot, option, as_of)
-    return sign * gamma * option.open_interest * option.multiplier * spot * spot * 0.01
+    if pricing_model == "black76":
+        gamma = black76_gamma(underlying_price, option, as_of)
+    else:
+        gamma = black_scholes_gamma(underlying_price, option, as_of)
+    return sign * gamma * option.open_interest * option.multiplier * underlying_price**2 * 0.01
 
 
-def _flip_level(options: list[Option], spot: float, as_of: datetime,
-                range_pct: float, grid_points: int) -> float | None:
-    lo, hi = spot * (1 - range_pct), spot * (1 + range_pct)
+def _flip_level(options: list[Option], underlying_price: float, as_of: datetime,
+                range_pct: float, grid_points: int, pricing_model: str) -> float | None:
+    lo, hi = underlying_price * (1 - range_pct), underlying_price * (1 + range_pct)
     xs = [lo + (hi - lo) * i / (grid_points - 1) for i in range(grid_points)]
-    ys = [sum(_contract_gex(x, o, as_of) for o in options) for x in xs]
+    ys = [sum(_contract_gex(x, o, as_of, pricing_model) for o in options) for x in xs]
     crossings = []
     for i in range(len(xs) - 1):
         if ys[i] == 0:
             crossings.append(xs[i])
         elif ys[i] * ys[i + 1] < 0:
-            # Linear interpolation between adjacent repriced grid points.
             crossings.append(xs[i] + (xs[i + 1] - xs[i]) *
                              abs(ys[i]) / (abs(ys[i]) + abs(ys[i + 1])))
-    return min(crossings, key=lambda x: abs(x - spot)) if crossings else None
+    return min(crossings, key=lambda x: abs(x - underlying_price)) if crossings else None
 
 
 def analyze_options(
@@ -134,15 +153,22 @@ def analyze_options(
     spot: float,
     as_of: datetime | None = None,
     *,
+    pricing_model: str = "black76",
     flip_range_pct: float = 0.15,
     grid_points: int = 201,
 ) -> GammaResult:
-    """Analyze a timestamped options snapshot using explicit dealer-position scenarios."""
+    """Analyze a timestamped options snapshot with explicit dealer-position scenarios.
+
+    pricing_model='black76' is the default for options on futures (e.g. COMEX OG).
+    Use pricing_model='black_scholes' only for options on a spot underlying.
+    """
     as_of = as_of or datetime.now(timezone.utc)
     if as_of.tzinfo is None:
         raise GammaDataError("as_of must be timezone-aware.")
+    if pricing_model not in ("black76", "black_scholes"):
+        raise GammaDataError("pricing_model must be 'black76' or 'black_scholes'.")
     if spot <= 0 or not 0 < flip_range_pct <= 1 or grid_points < 3:
-        raise GammaDataError("Invalid spot, flip range, or grid resolution.")
+        raise GammaDataError("Invalid underlying price, flip range, or grid resolution.")
 
     options = [_coerce_option(row) for row in rows]
     options = [o for o in options if o.expiration_utc > as_of and o.open_interest > 0]
@@ -152,7 +178,7 @@ def analyze_options(
     by_strike: dict[tuple[str, float], float] = {}
     positive = negative = 0.0
     for option in options:
-        value = _contract_gex(spot, option, as_of)
+        value = _contract_gex(spot, option, as_of, pricing_model)
         if value >= 0:
             positive += value
         else:
@@ -167,11 +193,12 @@ def analyze_options(
     call_wall = max(call_strikes, key=lambda x: x[1])[0] if call_strikes else None
     put_wall = max(put_strikes, key=lambda x: x[1])[0] if put_strikes else None
     net = positive + negative
-    flip = _flip_level(options, spot, as_of, flip_range_pct, grid_points)
+    flip = _flip_level(options, spot, as_of, flip_range_pct, grid_points, pricing_model)
     regime = "POSITIVE_GAMMA" if net > 0 else "NEGATIVE_GAMMA" if net < 0 else "NEUTRAL_GAMMA"
 
     return GammaResult(
         spot=round(spot, 8),
+        pricing_model=pricing_model,
         as_of_utc=as_of.astimezone(timezone.utc).isoformat(),
         contract_count=len(options),
         net_gex_usd_per_1pct=round(net, 2),
@@ -184,8 +211,9 @@ def analyze_options(
         data_quality="SCENARIO_BASED",
         assumptions=(
             "Dealer long/short positioning is an explicit input; it is not inferred from open interest.",
-            "Black-Scholes gamma is an approximation; American exercise, volatility skew and surface dynamics are not modeled.",
-            "Walls are strike-level absolute gamma concentration, not guaranteed support/resistance.",
-            "GEX is USD exposure for a 1% underlying move using the supplied contract multiplier.",
+            "Black-76 is used for options on futures; Black-Scholes is an alternative for spot-underlying options.",
+            "American exercise, volatility skew/smile dynamics, discrete hedging and changing positions are not modeled.",
+            "Call/put walls are strike-level absolute gamma concentrations, not guaranteed support/resistance.",
+            "GEX is USD exposure for a 1% move in the supplied underlying using the supplied contract multiplier.",
         ),
     )
