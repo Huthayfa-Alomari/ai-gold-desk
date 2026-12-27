@@ -78,3 +78,8 @@ Run:
 ```bash
 python -m pytest tests/test_gamma_exposure.py tests/test_gamma_data.py
 ```
+
+
+## Read-only committee integration
+
+The optional `GEX_REPORT_PATH` setting points to a JSON report produced by `tools/analyze_gex_snapshot.py`. `gamma_integration.py` revalidates its timestamp on each research cycle, accepts only scenario-based Black-76 futures analytics, and exposes a strict whitelist of fields to the committee. Missing, stale, malformed, non-finite, or non-Black-76 reports are marked unavailable; they do not block the ordinary analysis path. Every accepted report carries `execution_eligible=false`. The GEX payload is research evidence only and is not connected to the risk manager or execution gateway. Set `GEX_MAX_AGE_SECONDS` to the maximum allowed age (default 1800 seconds).
