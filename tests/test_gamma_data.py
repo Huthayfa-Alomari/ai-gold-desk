@@ -2,7 +2,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from gamma_data import SnapshotError, load_snapshot\nfrom gamma_exposure import Option, black76_price
+from gamma_data import SnapshotError, load_snapshot
+from gamma_exposure import Option, black76_price
 
 
 NOW = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
