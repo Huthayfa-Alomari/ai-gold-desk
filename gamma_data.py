@@ -10,12 +10,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from gamma_exposure import GammaDataError, Option, analyze_options
+from gamma_exposure import GammaDataError, Option, analyze_options, implied_volatility_black76
 
 
 REQUIRED_COLUMNS = {
     "snapshot_utc", "expiration_utc", "strike", "option_type",
-    "open_interest", "implied_volatility", "multiplier", "dealer_position",
+    "open_interest", "multiplier", "dealer_position",
 }
 
 
@@ -78,6 +78,8 @@ def load_snapshot(
             missing = REQUIRED_COLUMNS - headers
             if missing:
                 raise SnapshotError("Missing columns: " + ", ".join(sorted(missing)))
+            if "implied_volatility" not in headers and not {"bid_price", "ask_price"}.issubset(headers):
+                raise SnapshotError("Provide implied_volatility or both bid_price and ask_price columns.")
             rows = list(reader)
     except OSError as exc:
         raise SnapshotError(f"Cannot read options snapshot: {exc}") from exc
@@ -106,15 +108,34 @@ def load_snapshot(
     options = []
     for row_number, row in enumerate(rows, start=2):
         try:
+            expiry = _timestamp(row["expiration_utc"], "expiration_utc")
+            strike = float(row["strike"])
+            option_type = row["option_type"].strip().lower()
+            open_interest = float(row["open_interest"])
+            multiplier = float(row["multiplier"])
+            dealer_position = row["dealer_position"].strip().lower()
+            rate = float(row.get("risk_free_rate") or 0.0)
+            iv_text = (row.get("implied_volatility") or "").strip()
+            if iv_text:
+                iv = float(iv_text)
+            else:
+                if pricing_model != "black76":
+                    raise SnapshotError("Bid/ask IV inference currently requires pricing_model='black76'.")
+                bid, ask = float(row["bid_price"]), float(row["ask_price"])
+                if bid < 0 or ask <= 0 or ask < bid:
+                    raise SnapshotError("Invalid option bid/ask quote.")
+                provisional = Option(expiry, strike, option_type, open_interest, 0.20,
+                                     multiplier, dealer_position, rate)
+                iv = implied_volatility_black76((bid + ask) / 2.0, spot, provisional, snapshot_time)
             options.append(Option(
-                expiration_utc=_timestamp(row["expiration_utc"], "expiration_utc"),
-                strike=float(row["strike"]),
-                option_type=row["option_type"].strip().lower(),
-                open_interest=float(row["open_interest"]),
-                implied_volatility=float(row["implied_volatility"]),
-                multiplier=float(row["multiplier"]),
-                dealer_position=row["dealer_position"].strip().lower(),
-                risk_free_rate=float(row.get("risk_free_rate") or 0.0),
+                expiration_utc=expiry,
+                strike=strike,
+                option_type=option_type,
+                open_interest=open_interest,
+                implied_volatility=iv,
+                multiplier=multiplier,
+                dealer_position=dealer_position,
+                risk_free_rate=rate,
             ))
         except (ValueError, TypeError, KeyError, GammaDataError) as exc:
             raise SnapshotError(f"Invalid contract on CSV row {row_number}: {exc}") from exc
