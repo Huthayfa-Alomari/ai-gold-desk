@@ -56,6 +56,8 @@ def load_gamma_report(
         raise GammaReportError("report contains invalid numeric values")
     if underlying <= 0 or pricing_model != "black76" or quality != "SCENARIO_BASED":
         raise GammaReportError("report must use scenario-based Black-76 futures analytics")
+    if positive < 0 or negative > 0 or abs(net - (positive + negative)) > max(0.01, abs(net) * 1e-6):
+        raise GammaReportError("report GEX components are inconsistent")
     if regime not in {"POSITIVE_GAMMA", "NEGATIVE_GAMMA", "NEUTRAL_GAMMA"}:
         raise GammaReportError("unknown gamma regime")
 
@@ -63,7 +65,10 @@ def load_gamma_report(
         value = analysis.get(key)
         if value is None:
             return None
-        number = float(value)
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise GammaReportError(f"invalid {key}") from exc
         if not math.isfinite(number) or number <= 0:
             raise GammaReportError(f"invalid {key}")
         return number
