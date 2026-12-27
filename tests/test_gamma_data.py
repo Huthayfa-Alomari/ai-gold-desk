@@ -81,12 +81,12 @@ def test_bid_ask_quotes_can_supply_iv_when_iv_column_is_absent(tmp_path):
     expiry = NOW + timedelta(days=30)
     option = Option(expiry, 2600, "call", 100, 0.20, 100, "long", 0.04)
     premium = black76_price(2600, option, NOW, volatility=0.20)
-    header = "snapshot_utc,expiration_utc,strike,option_type,open_interest,bid_price,ask_price,multiplier,dealer_position,risk_free_rate,source\\n"
+    header = "snapshot_utc,expiration_utc,strike,option_type,open_interest,bid_price,ask_price,multiplier,dealer_position,risk_free_rate,source\n"
     rows = [
         f"{NOW.isoformat()},{expiry.isoformat()},2600,call,100,{premium - 0.01},{premium + 0.01},100,long,0.04,test-feed"
         for _ in range(6)
     ]
-    path.write_text(header + "\\n".join(rows) + "\\n", encoding="utf-8")
+    path.write_text(header + "\n".join(rows) + "\n", encoding="utf-8")
     result = load_snapshot(path, 2600, now=NOW)
     assert result.contract_count == 6
     assert result.analysis["pricing_model"] == "black76"
