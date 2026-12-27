@@ -61,6 +61,7 @@ def load_snapshot(
     now: datetime | None = None,
     max_age_seconds: int = 1800,
     min_contracts: int = 5,
+    pricing_model: str = "black76",
 ) -> SnapshotReport:
     """Load one CSV snapshot and calculate GEX after strict validation."""
     now = now or datetime.now(timezone.utc)
@@ -125,7 +126,7 @@ def load_snapshot(
         )
 
     try:
-        result = analyze_options(active, spot, snapshot_time)
+        result = analyze_options(active, spot, snapshot_time, pricing_model=pricing_model)
     except GammaDataError as exc:
         raise SnapshotError(str(exc)) from exc
 
