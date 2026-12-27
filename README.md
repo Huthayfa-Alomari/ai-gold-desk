@@ -54,7 +54,11 @@
 
 ## الاختبار
 
-207 اختباراً دون اتصال بأي خدمة: `python -m pytest -q`. CI يعمل على ويندوز مع كل push. راجع [docs/TESTING.md](docs/TESTING.md).
+226 اختباراً دون اتصال بأي خدمة: `python -m pytest -q`. CI يعمل على ويندوز مع كل push. راجع [docs/TESTING.md](docs/TESTING.md).
+
+## Gamma Exposure (اختياري)
+
+يمكن تحليل ملف خيارات COMEX/Gold Futures عبر `tools/analyze_gex_snapshot.py` ثم تمرير تقرير JSON إلى اللجنة كدليل بحثي فقط عبر `GEX_REPORT_PATH` و`GEX_MAX_AGE_SECONDS`. يجب أن يكون التقرير حديثاً، ومبنياً على Black-76، وموسوماً `SCENARIO_BASED` مع `execution_eligible=false`. اتجاه مراكز المتعاملين لا يُستنتج من Open Interest. غياب التقرير أو فساده لا يوقف التحليل الأساسي، ولا يستطيع GEX اعتماد صفقة أو تجاوز Risk Manager. راجع [docs/GAMMA_EXPOSURE.md](docs/GAMMA_EXPOSURE.md).
 
 ## الحدود الحالية
 
