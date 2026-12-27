@@ -46,8 +46,8 @@ def test_walls_are_strike_concentrations():
         option("put", "short", 2550, 500),
     ]
     result = analyze_options(rows, 2600, NOW)
-    assert result.nearest_call_wall == 2650
-    assert result.nearest_put_wall == 2550
+    assert result.call_wall_strike == 2650
+    assert result.put_wall_strike == 2550
     assert result.contract_count == 3
 
 
@@ -83,3 +83,13 @@ def test_non_finite_market_inputs_are_rejected():
     invalid = Option(EXP, float("nan"), "call", 100, 0.2, 100, "long")
     with pytest.raises(GammaDataError, match="finite"):
         analyze_options([invalid], 2600, NOW)
+
+
+def test_opposing_positions_net_at_same_strike_for_wall():
+    rows = [
+        option("call", "long", 2600, 100),
+        option("call", "short", 2600, 100),
+        option("call", "long", 2650, 10),
+    ]
+    result = analyze_options(rows, 2600, NOW)
+    assert result.call_wall_strike == 2650
