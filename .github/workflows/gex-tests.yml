@@ -1,6 +1,7 @@
 name: GEX unit tests
 
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - "gamma_exposure.py"
