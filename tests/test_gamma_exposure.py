@@ -2,7 +2,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from gamma_exposure import GammaDataError, Option, analyze_options, black_scholes_gamma
+from gamma_exposure import (
+    GammaDataError, Option, analyze_options, black76_gamma, black_scholes_gamma,
+)
 
 
 NOW = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
@@ -13,10 +15,19 @@ def option(kind="call", dealer="long", strike=2600, oi=100):
     return Option(EXP, strike, kind, oi, 0.20, 100, dealer, 0.04)
 
 
-def test_call_and_put_gamma_are_equal():
-    assert black_scholes_gamma(2600, option("call"), NOW) == pytest.approx(
-        black_scholes_gamma(2600, option("put"), NOW)
-    )
+@pytest.mark.parametrize("model,fn", [
+    ("black76", black76_gamma),
+    ("black_scholes", black_scholes_gamma),
+])
+def test_call_and_put_gamma_are_equal(model, fn):
+    assert fn(2600, option("call"), NOW) == pytest.approx(fn(2600, option("put"), NOW))
+    result = analyze_options([option()], 2600, NOW, pricing_model=model)
+    assert result.pricing_model == model
+
+
+def test_black76_is_default_for_futures_options():
+    result = analyze_options([option()], 2600, NOW)
+    assert result.pricing_model == "black76"
 
 
 def test_dealer_position_controls_gex_sign():
@@ -59,3 +70,8 @@ def test_expired_contracts_are_excluded():
 def test_flip_is_none_without_sign_change():
     result = analyze_options([option(dealer="long")], 2600, NOW)
     assert result.gamma_flip is None
+
+
+def test_invalid_pricing_model_is_rejected():
+    with pytest.raises(GammaDataError, match="pricing_model"):
+        analyze_options([option()], 2600, NOW, pricing_model="unknown")
