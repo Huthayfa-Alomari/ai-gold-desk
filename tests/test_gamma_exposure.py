@@ -3,7 +3,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from gamma_exposure import (
-    GammaDataError, Option, analyze_options, black76_gamma, black_scholes_gamma,\n    black76_price, implied_volatility_black76,
+    GammaDataError, Option, analyze_options, black76_gamma, black_scholes_gamma,
+    black76_price, implied_volatility_black76,
 )
 
 
