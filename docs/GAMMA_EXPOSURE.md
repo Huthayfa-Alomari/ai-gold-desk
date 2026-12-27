@@ -38,7 +38,7 @@ The caller must also supply the matching underlying price. The CLI defaults to B
   `dealer_sign × gamma × open_interest × multiplier × underlying² × 0.01`.
 - Net GEX is reported in USD per 1% move in the supplied underlying.
 - Gamma flip is estimated by scanning a configurable underlying-price range and interpolating a net-GEX zero crossing.
-- Call/put walls are the strikes with the largest gross absolute gamma concentration within their respective option type.
+- Call/put walls are the strikes with the largest absolute net dealer GEX within their respective option type; opposing dealer-position inputs at the same strike offset.
 
 ## Data availability
 
@@ -49,7 +49,7 @@ CME's official options analytics page describes Greeks/IV snapshots refreshed ev
 1. Open interest is not directional and does not reveal dealer inventory. Never manufacture `dealer_position` from call/put labels or OI alone.
 2. A gamma flip is meaningful only for the supplied option universe, timestamp, IV assumptions, model and dealer-position scenario.
 3. Black-76/Black-Scholes gamma are model outputs. American exercise, volatility surface dynamics, discrete hedging, customer/dealer inventory and changing positions are not fully modeled.
-4. Call/put walls are concentration levels, not guaranteed support/resistance.
+4. Call/put walls are concentration levels based on net scenario GEX, not guaranteed support/resistance.
 5. COMEX options positioning cannot be treated as exact dealer positioning in OTC XAUUSD.
 6. No GEX value should affect trade authorization until a validated data provider, freshness/coverage checks, underlying mapping and out-of-sample testing exist.
 
