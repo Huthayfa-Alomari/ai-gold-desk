@@ -23,10 +23,10 @@ Each CSV/record row must provide:
 | strike | Option strike in the same price units as the underlying |
 | option_type | `call` or `put` |
 | open_interest | Open contracts |
-| implied_volatility | Annualized decimal IV (e.g. 0.20 = 20%) |
+| implied_volatility | Optional annualized decimal IV (e.g. 0.20 = 20%); if blank/absent, both bid_price and ask_price are required and IV is inferred with Black-76 |
 | multiplier | Contract multiplier from the exact instrument specification |
 | dealer_position | `long` or `short`, from a defensible positioning source or explicit scenario |
-| source | Optional consistent source label |
+| bid_price / ask_price | Optional option premiums per underlying unit; provide both when IV is absent |\n| source | Optional consistent source label |
 | risk_free_rate | Optional annualized decimal rate |
 
 The caller must also supply the matching underlying price. The CLI defaults to Black-76.
@@ -40,9 +40,13 @@ The caller must also supply the matching underlying price. The CLI defaults to B
 - Gamma flip is estimated by scanning a configurable underlying-price range and interpolating a net-GEX zero crossing.
 - Call/put walls are the strikes with the largest absolute net dealer GEX within their respective option type; opposing dealer-position inputs at the same strike offset.
 
+## Implied volatility from quotes
+
+If a chain provider supplies bid/ask prices but not pre-calculated IV, the CSV adapter uses the bid/ask midpoint and a Black-76 bisection solver to infer annualized IV. This is available only with `pricing_model=black76`. Reject crossed/invalid markets and premiums outside model bounds; do not substitute last-trade prices for a current two-sided quote without explicitly labeling the resulting snapshot as stale or indicative.
+
 ## Data availability
 
-CME's official options analytics page describes Greeks/IV snapshots refreshed every five minutes and five years of historical data. However, the public page currently marks REST API access as “Coming soon”; treat it as a future provider integration, not an active free endpoint. CME public gold options quote pages show delayed market data, and volume/open-interest downloads require an account. Confirm licensing, API entitlement and actual product coverage before implementation.
+CME's official options analytics page describes Greeks/IV snapshots refreshed every five minutes and five years of historical data. However, the public page currently marks REST API access as “Coming soon”; treat it as a future provider integration, not an active free endpoint. CME public gold options quote pages show delayed market data, and volume/open-interest downloads require an account.\n\nDatabento is a viable provider candidate for COMEX options-on-futures data. Its options product page says it does not provide pre-calculated IV/Greeks, so this project must derive IV from bid/ask and calculate Greeks. Published pricing describes historical pay-as-you-go access and a Standard live plan at $199/month; pricing and exchange licensing must be rechecked before any paid connection. The current CSV adapter is intentionally provider-neutral and does not make API calls.
 
 ## Local CLI
 
