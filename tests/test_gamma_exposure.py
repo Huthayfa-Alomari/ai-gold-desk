@@ -75,3 +75,11 @@ def test_flip_is_none_without_sign_change():
 def test_invalid_pricing_model_is_rejected():
     with pytest.raises(GammaDataError, match="pricing_model"):
         analyze_options([option()], 2600, NOW, pricing_model="unknown")
+
+
+def test_non_finite_market_inputs_are_rejected():
+    with pytest.raises(GammaDataError, match="positive"):
+        analyze_options([option()], float("nan"), NOW)
+    invalid = Option(EXP, float("nan"), "call", 100, 0.2, 100, "long")
+    with pytest.raises(GammaDataError, match="finite"):
+        analyze_options([invalid], 2600, NOW)
