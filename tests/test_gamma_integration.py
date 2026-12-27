@@ -78,3 +78,19 @@ def test_non_finite_gex_rejected(tmp_path):
     value["analysis"]["net_gex_usd_per_1pct"] = float("nan")
     with pytest.raises(GammaReportError, match="numeric"):
         load_gamma_report(write_report(tmp_path, value), now=now)
+
+
+def test_inconsistent_gex_components_rejected(tmp_path):
+    now = datetime(2026, 12, 27, 12, tzinfo=UTC)
+    value = report(now)
+    value["analysis"]["net_gex_usd_per_1pct"] = 999999.0
+    with pytest.raises(GammaReportError, match="inconsistent"):
+        load_gamma_report(write_report(tmp_path, value), now=now)
+
+
+def test_invalid_optional_level_rejected(tmp_path):
+    now = datetime(2026, 12, 27, 12, tzinfo=UTC)
+    value = report(now)
+    value["analysis"]["call_wall_strike"] = "not-a-number"
+    with pytest.raises(GammaReportError, match="call_wall_strike"):
+        load_gamma_report(write_report(tmp_path, value), now=now)
