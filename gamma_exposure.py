@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from math import exp, isfinite, log, pi, sqrt
+from math import erf, exp, isfinite, log, pi, sqrt
 from typing import Iterable, Mapping
 
 
@@ -110,6 +110,71 @@ def black_scholes_gamma(spot: float, option: Option, as_of: datetime) -> float:
     d1 = (log(spot / option.strike) +
           (option.risk_free_rate + 0.5 * sigma * sigma) * t) / (sigma * root_t)
     return exp(-option.risk_free_rate * t) * _normal_pdf(d1) / (spot * sigma * root_t)
+
+
+def _normal_cdf(x: float) -> float:
+    return 0.5 * (1.0 + erf(x / sqrt(2.0)))
+
+
+def black76_price(futures_price: float, option: Option, as_of: datetime,
+                  volatility: float | None = None) -> float:
+    """European Black-76 option premium per underlying unit."""
+    if futures_price <= 0:
+        raise GammaDataError("futures_price must be positive.")
+    t = _year_fraction(option.expiration_utc, as_of)
+    if t <= 0:
+        intrinsic = max(futures_price - option.strike, 0.0) if option.option_type == "call" else max(option.strike - futures_price, 0.0)
+        return intrinsic
+    sigma = volatility if volatility is not None else option.implied_volatility
+    if not isfinite(sigma) or sigma <= 0:
+        raise GammaDataError("volatility must be finite and positive.")
+    root_t = sqrt(t)
+    d1 = (log(futures_price / option.strike) + 0.5 * sigma * sigma * t) / (sigma * root_t)
+    d2 = d1 - sigma * root_t
+    discount = exp(-option.risk_free_rate * t)
+    if option.option_type == "call":
+        return discount * (futures_price * _normal_cdf(d1) - option.strike * _normal_cdf(d2))
+    return discount * (option.strike * _normal_cdf(-d2) - futures_price * _normal_cdf(-d1))
+
+
+def implied_volatility_black76(
+    option_price: float,
+    futures_price: float,
+    option: Option,
+    as_of: datetime,
+    *,
+    tolerance: float = 1e-8,
+    max_iterations: int = 120,
+) -> float:
+    """Infer annualized IV from a per-unit option premium using bisection."""
+    if not isfinite(option_price) or option_price <= 0:
+        raise GammaDataError("option_price must be finite and positive.")
+    t = _year_fraction(option.expiration_utc, as_of)
+    if t <= 0:
+        raise GammaDataError("Cannot infer IV for an expired option.")
+    discount = exp(-option.risk_free_rate * t)
+    if option.option_type == "call":
+        lower, upper = discount * max(futures_price - option.strike, 0.0), discount * futures_price
+    else:
+        lower, upper = discount * max(option.strike - futures_price, 0.0), discount * option.strike
+    if option_price <= lower + tolerance or option_price >= upper - tolerance:
+        raise GammaDataError("Option premium is outside Black-76 IV bounds or too close to intrinsic/upper bound.")
+
+    lo, hi = 1e-6, 5.0
+    low_price = black76_price(futures_price, option, as_of, lo)
+    high_price = black76_price(futures_price, option, as_of, hi)
+    if option_price < low_price - tolerance or option_price > high_price + tolerance:
+        raise GammaDataError("Option premium cannot be represented within the supported IV range.")
+    for _ in range(max_iterations):
+        mid = (lo + hi) / 2.0
+        value = black76_price(futures_price, option, as_of, mid)
+        if abs(value - option_price) <= tolerance:
+            return mid
+        if value < option_price:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
 
 
 def black76_gamma(futures_price: float, option: Option, as_of: datetime) -> float:
