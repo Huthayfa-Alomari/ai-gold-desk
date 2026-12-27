@@ -6,7 +6,7 @@ This module calculates scenario-based GEX from a timestamped options-chain snaps
 
 ## Gold instrument and pricing model
 
-For COMEX Gold options (product code **OG**) on Gold futures, use **Black-76** and the matching Gold futures price as the underlying input. CME lists the standard Gold futures option contract unit as **100 troy ounces**; use the contract multiplier from the exact instrument specification and do not assume all related products have the same multiplier.
+For COMEX Gold options (product code **OG**) on Gold futures, use **Black-76** and the matching Gold futures price as the underlying input. Use the contract multiplier from the exact instrument specification; do not assume all related products have the same multiplier.
 
 Do not feed XAUUSD spot directly into a GC/OG futures-options chain. Gold futures and broker XAUUSD spot are related but distinct underlyings. A future adapter must map the option series to its underlying futures contract and timestamp; any spot/futures basis conversion must be explicit and measured.
 
@@ -26,7 +26,8 @@ Each CSV/record row must provide:
 | implied_volatility | Optional annualized decimal IV (e.g. 0.20 = 20%); if blank/absent, both bid_price and ask_price are required and IV is inferred with Black-76 |
 | multiplier | Contract multiplier from the exact instrument specification |
 | dealer_position | `long` or `short`, from a defensible positioning source or explicit scenario |
-| bid_price / ask_price | Optional option premiums per underlying unit; provide both when IV is absent |\n| source | Optional consistent source label |
+| bid_price / ask_price | Optional option premiums per underlying unit; provide both when IV is absent |
+| source | Optional consistent source label |
 | risk_free_rate | Optional annualized decimal rate |
 
 The caller must also supply the matching underlying price. The CLI defaults to Black-76.
@@ -46,7 +47,7 @@ If a chain provider supplies bid/ask prices but not pre-calculated IV, the CSV a
 
 ## Data availability
 
-CME's official options analytics page describes Greeks/IV snapshots refreshed every five minutes and five years of historical data. However, the public page currently marks REST API access as “Coming soon”; treat it as a future provider integration, not an active free endpoint. CME public gold options quote pages show delayed market data, and volume/open-interest downloads require an account.\n\nDatabento is a viable provider candidate for COMEX options-on-futures data. Its options product page says it does not provide pre-calculated IV/Greeks, so this project must derive IV from bid/ask and calculate Greeks. Published pricing describes historical pay-as-you-go access and a Standard live plan at $199/month; pricing and exchange licensing must be rechecked before any paid connection. The current CSV adapter is intentionally provider-neutral and does not make API calls.
+The current adapter is provider-neutral and does not make API calls. A live or historical provider must be evaluated separately for exchange licensing, instrument coverage, quote freshness, and the availability of two-sided option quotes. Do not assume a free public endpoint provides a complete options chain or dealer positioning.
 
 ## Local CLI
 
@@ -69,17 +70,14 @@ Use the matching COMEX Gold futures price for an OG chain. The `--spot` flag rem
 
 ## Current integration status
 
-The calculator, strict CSV snapshot loader and CLI are isolated from the live signal decision and MT5 order path. The repository's existing main.py imports package paths that do not exist in the current flat tree; reconcile that project structure before connecting GEX to the live AI meeting.
+The read-only adapter is connected to `main.py` through `_research_evidence`, and `run_committee` passes that evidence to the specialists, Red Team, and chair. It is not connected to `RiskManager` or `ExecutionGateway`. Missing, stale, malformed, non-finite, or non-Black-76 reports are marked unavailable; the ordinary analysis path continues. Every accepted report carries `execution_eligible=false`.
 
 ## Validation
 
-Run:
+Run the complete offline suite with:
 
 ```bash
-python -m pytest tests/test_gamma_exposure.py tests/test_gamma_data.py
+python -m pytest -q
 ```
 
-
-## Read-only committee integration
-
-The optional `GEX_REPORT_PATH` setting points to a JSON report produced by `tools/analyze_gex_snapshot.py`. `gamma_integration.py` revalidates its timestamp on each research cycle, accepts only scenario-based Black-76 futures analytics, and exposes a strict whitelist of fields to the committee. Missing, stale, malformed, non-finite, or non-Black-76 reports are marked unavailable; they do not block the ordinary analysis path. Every accepted report carries `execution_eligible=false`. The GEX payload is research evidence only and is not connected to the risk manager or execution gateway. Set `GEX_MAX_AGE_SECONDS` to the maximum allowed age (default 1800 seconds).
+The current CI evidence for the integrated branch is 260 passing tests on Windows Python 3.11, plus 40 GEX-specific tests in the dedicated workflow.
