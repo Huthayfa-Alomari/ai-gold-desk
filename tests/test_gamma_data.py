@@ -25,7 +25,16 @@ def test_loads_fresh_single_snapshot(tmp_path):
     result = load_snapshot(path, 2600, now=NOW)
     assert result.contract_count == 6
     assert result.analysis["regime"] == "POSITIVE_GAMMA"
+    assert result.analysis["pricing_model"] == "black76"
     assert result.to_dict()["execution_eligible"] is False
+
+
+def test_spot_option_model_can_be_selected(tmp_path):
+    path = tmp_path / "spot-chain.csv"
+    expiry = NOW + timedelta(days=30)
+    write_csv(path, [row(expiry, 2500 + i * 10) for i in range(6)])
+    result = load_snapshot(path, 2600, now=NOW, pricing_model="black_scholes")
+    assert result.analysis["pricing_model"] == "black_scholes"
 
 
 def test_rejects_stale_snapshot(tmp_path):
