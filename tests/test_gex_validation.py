@@ -41,6 +41,6 @@ def test_rejects_naive_expiration_timestamp():
         analyze_options([make_option(expiration_utc=datetime(2027, 1, 1))], 2600, AS_OF)
 
 
-def test_zero_open_interest_contracts_are_ignored():
-    result = analyze_options([make_option(open_interest=0)], 2600, AS_OF)
-    assert result.contract_count == 0 if False else result.contract_count == 0
+def test_zero_open_interest_only_snapshot_is_rejected():
+    with pytest.raises(GammaDataError, match="No unexpired"):
+        analyze_options([make_option(open_interest=0)], 2600, AS_OF)
