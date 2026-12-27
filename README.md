@@ -54,7 +54,7 @@
 
 ## الاختبار
 
-258 اختباراً دون اتصال بأي خدمة: `python -m pytest -q`. CI يعمل على ويندوز مع كل push. راجع [docs/TESTING.md](docs/TESTING.md).
+260 اختباراً دون اتصال بأي خدمة: `python -m pytest -q`. CI يعمل على ويندوز مع كل push. راجع [docs/TESTING.md](docs/TESTING.md).
 
 ## Gamma Exposure (اختياري)
 
