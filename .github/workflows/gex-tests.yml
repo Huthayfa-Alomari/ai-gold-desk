@@ -1,0 +1,33 @@
+name: GEX unit tests
+
+on:
+  pull_request:
+    paths:
+      - "gamma_exposure.py"
+      - "gamma_data.py"
+      - "tests/**"
+      - "tools/**"
+      - ".github/workflows/gex-tests.yml"
+  push:
+    branches: [main, "feat/**"]
+    paths:
+      - "gamma_exposure.py"
+      - "gamma_data.py"
+      - "tests/**"
+      - "tools/**"
+      - ".github/workflows/gex-tests.yml"
+
+jobs:
+  gex-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependency
+        run: python -m pip install --upgrade pytest
+      - name: Run GEX unit tests
+        run: python -m pytest -q tests/test_gamma_exposure.py tests/test_gamma_data.py
+      - name: Compile GEX modules
+        run: python -m py_compile gamma_exposure.py gamma_data.py tools/analyze_gex_snapshot.py
