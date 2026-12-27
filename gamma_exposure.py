@@ -147,8 +147,8 @@ def implied_volatility_black76(
     max_iterations: int = 120,
 ) -> float:
     """Infer annualized IV from a per-unit option premium using bisection."""
-    if not isfinite(option_price) or option_price <= 0:
-        raise GammaDataError("option_price must be finite and positive.")
+    if not all(isfinite(x) for x in (option_price, futures_price, tolerance)) or option_price <= 0 or futures_price <= 0 or tolerance <= 0:
+        raise GammaDataError("option_price, futures_price and tolerance must be finite and positive.")
     t = _year_fraction(option.expiration_utc, as_of)
     if t <= 0:
         raise GammaDataError("Cannot infer IV for an expired option.")
