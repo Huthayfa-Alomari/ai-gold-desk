@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from math import exp, log, pi, sqrt
+from math import exp, isfinite, log, pi, sqrt
 from typing import Iterable, Mapping
 
 
@@ -86,6 +86,9 @@ def _coerce_option(row: Option | Mapping) -> Option:
         raise GammaDataError("option_type must be 'call' or 'put'.")
     if item.dealer_position not in ("long", "short"):
         raise GammaDataError("dealer_position must be explicitly 'long' or 'short'.")
+    if not all(isfinite(x) for x in (item.strike, item.open_interest, item.multiplier,
+                                     item.implied_volatility, item.risk_free_rate)):
+        raise GammaDataError("All numeric option fields must be finite.")
     if item.strike <= 0 or item.open_interest < 0 or item.multiplier <= 0:
         raise GammaDataError("Strike/multiplier must be positive and OI cannot be negative.")
     if not 0 < item.implied_volatility <= 5:
@@ -167,7 +170,7 @@ def analyze_options(
         raise GammaDataError("as_of must be timezone-aware.")
     if pricing_model not in ("black76", "black_scholes"):
         raise GammaDataError("pricing_model must be 'black76' or 'black_scholes'.")
-    if spot <= 0 or not 0 < flip_range_pct <= 1 or grid_points < 3:
+    if not isfinite(spot) or not isfinite(flip_range_pct) or spot <= 0 or not 0 < flip_range_pct <= 1 or grid_points < 3:
         raise GammaDataError("Invalid underlying price, flip range, or grid resolution.")
 
     options = [_coerce_option(row) for row in rows]
