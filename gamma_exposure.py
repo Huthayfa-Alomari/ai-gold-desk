@@ -31,7 +31,7 @@ class Option:
 
 @dataclass(frozen=True)
 class GammaResult:
-    spot: float
+    underlying_price: float
     pricing_model: str
     as_of_utc: str
     contract_count: int
@@ -40,8 +40,8 @@ class GammaResult:
     negative_gex_usd_per_1pct: float
     regime: str
     gamma_flip: float | None
-    nearest_call_wall: float | None
-    nearest_put_wall: float | None
+    call_wall_strike: float | None
+    put_wall_strike: float | None
     data_quality: str
     assumptions: tuple[str, ...]
 
@@ -187,20 +187,20 @@ def analyze_options(
         else:
             negative += value
         key = (option.option_type, option.strike)
-        by_strike[key] = by_strike.get(key, 0.0) + abs(value)
+        by_strike[key] = by_strike.get(key, 0.0) + value
 
     call_strikes = [(strike, value) for (kind, strike), value in by_strike.items()
                     if kind == "call"]
     put_strikes = [(strike, value) for (kind, strike), value in by_strike.items()
                    if kind == "put"]
-    call_wall = max(call_strikes, key=lambda x: x[1])[0] if call_strikes else None
-    put_wall = max(put_strikes, key=lambda x: x[1])[0] if put_strikes else None
+    call_wall = max(call_strikes, key=lambda x: abs(x[1]))[0] if call_strikes else None
+    put_wall = max(put_strikes, key=lambda x: abs(x[1]))[0] if put_strikes else None
     net = positive + negative
     flip = _flip_level(options, spot, as_of, flip_range_pct, grid_points, pricing_model)
     regime = "POSITIVE_GAMMA" if net > 0 else "NEGATIVE_GAMMA" if net < 0 else "NEUTRAL_GAMMA"
 
     return GammaResult(
-        spot=round(spot, 8),
+        underlying_price=round(spot, 8),
         pricing_model=pricing_model,
         as_of_utc=as_of.astimezone(timezone.utc).isoformat(),
         contract_count=len(options),
@@ -209,8 +209,8 @@ def analyze_options(
         negative_gex_usd_per_1pct=round(negative, 2),
         regime=regime,
         gamma_flip=round(flip, 8) if flip is not None else None,
-        nearest_call_wall=round(call_wall, 8) if call_wall is not None else None,
-        nearest_put_wall=round(put_wall, 8) if put_wall is not None else None,
+        call_wall_strike=round(call_wall, 8) if call_wall is not None else None,
+        put_wall_strike=round(put_wall, 8) if put_wall is not None else None,
         data_quality="SCENARIO_BASED",
         assumptions=(
             "Dealer long/short positioning is an explicit input; it is not inferred from open interest.",
