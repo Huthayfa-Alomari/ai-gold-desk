@@ -1,0 +1,66 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from gamma_data import SnapshotError, load_snapshot
+
+
+NOW = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
+
+
+def write_csv(path, rows):
+    header = "snapshot_utc,expiration_utc,strike,option_type,open_interest,implied_volatility,multiplier,dealer_position,source\n"
+    path.write_text(header + "\n".join(rows) + "\n", encoding="utf-8")
+
+
+def row(expiry, strike, kind="call", dealer="long", oi=100, snapshot=None):
+    snapshot = snapshot or NOW.isoformat()
+    return f"{snapshot},{expiry.isoformat()},{strike},{kind},{oi},0.2,100,{dealer},test-fixture"
+
+
+def test_loads_fresh_single_snapshot(tmp_path):
+    path = tmp_path / "chain.csv"
+    expiry = NOW + timedelta(days=30)
+    write_csv(path, [row(expiry, 2500 + i * 10) for i in range(6)])
+    result = load_snapshot(path, 2600, now=NOW)
+    assert result.contract_count == 6
+    assert result.analysis["regime"] == "POSITIVE_GAMMA"
+    assert result.to_dict()["execution_eligible"] is False
+
+
+def test_rejects_stale_snapshot(tmp_path):
+    path = tmp_path / "stale.csv"
+    old = NOW - timedelta(hours=2)
+    expiry = NOW + timedelta(days=30)
+    write_csv(path, [row(expiry, 2600, snapshot=old.isoformat()) for _ in range(5)])
+    with pytest.raises(SnapshotError, match="Stale snapshot"):
+        load_snapshot(path, 2600, now=NOW, max_age_seconds=1800)
+
+
+def test_rejects_mixed_snapshot_times(tmp_path):
+    path = tmp_path / "mixed.csv"
+    expiry = NOW + timedelta(days=30)
+    write_csv(path, [
+        row(expiry, 2600),
+        row(expiry, 2610, snapshot=(NOW - timedelta(minutes=1)).isoformat()),
+    ])
+    with pytest.raises(SnapshotError, match="same snapshot timestamp"):
+        load_snapshot(path, 2600, now=NOW, min_contracts=1)
+
+
+def test_rejects_missing_dealer_position_column(tmp_path):
+    path = tmp_path / "bad.csv"
+    path.write_text(
+        "snapshot_utc,expiration_utc,strike,option_type,open_interest,implied_volatility,multiplier\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SnapshotError, match="Missing columns"):
+        load_snapshot(path, 2600, now=NOW)
+
+
+def test_rejects_insufficient_contracts(tmp_path):
+    path = tmp_path / "small.csv"
+    expiry = NOW + timedelta(days=30)
+    write_csv(path, [row(expiry, 2600)])
+    with pytest.raises(SnapshotError, match="Insufficient active contracts"):
+        load_snapshot(path, 2600, now=NOW, min_contracts=5)
