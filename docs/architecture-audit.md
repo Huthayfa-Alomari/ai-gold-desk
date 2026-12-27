@@ -127,4 +127,4 @@ Previously open P1 items (broker-day alignment and DST, data freshness and conti
 - Keep dry-run, kill switch, and Demo-only protections intact.
 - Unknown account, data, approval, or execution state must fail closed.
 
-**Audit status:** the foundations listed in section 2 are implemented with offline regression coverage (220 tests, including the 42 account-isolation / D1-W1 / callback-authorization regressions and the 13 account-identity-collision regressions of this cycle); CI must be green on the exact pushed head of this audit's code line — verified after the final push. Environment-level verification (Windows, MT5, Telegram, Ollama, demo execution) remains the user's next milestone.
+**Audit status:** the foundations listed in section 2 are implemented with offline regression coverage (258 tests, including the 42 account-isolation / D1-W1 / callback-authorization regressions and the 13 account-identity-collision regressions of this cycle); CI must be green on the exact pushed head of this audit's code line — verified after the final push. Environment-level verification (Windows, MT5, Telegram, Ollama, demo execution) remains the user's next milestone.
