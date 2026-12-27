@@ -44,6 +44,16 @@ The caller must also supply the matching underlying price. The CLI defaults to B
 
 CME's official options analytics page describes Greeks/IV snapshots refreshed every five minutes and five years of historical data. However, the public page currently marks REST API access as “Coming soon”; treat it as a future provider integration, not an active free endpoint. CME public gold options quote pages show delayed market data, and volume/open-interest downloads require an account. Confirm licensing, API entitlement and actual product coverage before implementation.
 
+## Local CLI
+
+After placing a real, timestamped chain snapshot in the CSV format, run:
+
+```bash
+python tools/analyze_gex_snapshot.py --csv data/options_snapshot.csv --underlying-price 2600 --pricing-model black76 --max-age-minutes 30 --min-contracts 5
+```
+
+Use the matching COMEX Gold futures price for an OG chain. The `--spot` flag remains as a compatibility alias, but `--underlying-price` is preferred because the default model is Black-76.
+
 ## Critical limitations
 
 1. Open interest is not directional and does not reveal dealer inventory. Never manufacture `dealer_position` from call/put labels or OI alone.
