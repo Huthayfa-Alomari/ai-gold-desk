@@ -1,10 +1,10 @@
 # AI Gold Desk — Architecture Audit
 
-**Audit date:** 2026-12-25 (refreshed: account isolation, D1/W1 calendar validation, callback authorization, account identity collision resistance)
-**Audited branch:** `feat/three-operating-modes`
-**Audited commit:** `4d59dad82692c2732e84a4e3e1b8f961f31a2edb` (pre-fix baseline; the fixes land as new commits on the same branch)
+**Audit date:** 2026-12-28 (post-merge documentation refresh; includes GEX integration and end-to-end safety tests)
+**Audited branch:** `main`
+**Audited commit:** `e76ad370a5896c2e2d0279c20bb127c1340ea9dd` (merge commit for PR #3; includes PR #1 core)
 **Current code line:** timezone engine, market-data integrity with D1/W1 session rules, account-scoped risk persistence, feature engine, strategy framework, eight-specialist committee with research evidence, managed backtest lifecycle, research stack (walk-forward / Monte Carlo / Time Machine / calibration), LLM router, calendar providers, dashboard, messages, orchestrator integration
-**Pull request:** [#1](https://github.com/Huthayfa-Alomari/ai-gold-desk/pull/1) — open, draft, not merged
+**Merge history:** [PR #1](https://github.com/Huthayfa-Alomari/ai-gold-desk/pull/1) and [PR #3](https://github.com/Huthayfa-Alomari/ai-gold-desk/pull/3) merged into `main`; standalone [PR #2](https://github.com/Huthayfa-Alomari/ai-gold-desk/pull/2) closed as superseded because its GEX files are included in PR #3
 **Delivery report:** [DELIVERY_REPORT.md](DELIVERY_REPORT.md)
 
 ## 1. Scope and safety
@@ -78,8 +78,8 @@ demo_only: true
 
 ## 3. Current CI status and regression
 
-- The suite grew from 61 tests (start of this work line) to **165 offline tests**, then to **207** with the account-isolation, D1/W1 continuity and callback-authorization regressions, and now to **220** with the account-identity-collision regressions; all passing locally on Python 3.12 before each push; CI runs them on Windows Python 3.11.
-- GitHub Actions Run #99 was the last known successful run for the pre-fix commit `4d59dad`; the fix commits trigger fresh runs that must be green on the exact pushed head before this audit is considered current (status re-verified after the final push).
+- The integrated PR #3 head passed **267 offline Python tests** on Windows Python 3.11 (GitHub Actions run 52300411490) and **40 GEX tests** plus GEX module compilation (run 52300411832). A fresh full Python suite was triggered on the merge commit `e76ad370a5896c2e2d0279c20bb127c1340ea9dd` (run 52301770412); its post-merge result must be checked before this audit is marked fully green. The GEX workflow on the merge commit passed (run 52301770418).
+- The current post-merge CI links are tracked in the repository Actions page; do not treat pre-merge success as a substitute for the fresh `main` run.
 - Push-corruption incidents (an approval UPDATE SQL typo; a veto-quality parameter name) were caught by re-running the suite on the pushed tree, fixed immediately (`a4a41fc`, `6f593f9`), and remain covered by regression tests. This cycle added one more incident (INSERT placeholder count) caught by blob-SHA comparison and fixed the same way.
 - One wall-clock-dependent test (midweek gap) was made deterministic with fixed timestamps and an explicit `now_ts`; the D1/W1 suites use fixed 2026 fixtures throughout.
 
@@ -121,10 +121,10 @@ Previously open P1 items (broker-day alignment and DST, data freshness and conti
 
 ## 7. Non-negotiable safety invariants
 
-- Do not merge PR #1 or change `main` without explicit review and prolonged Demo validation.
+- Changes to `main` require explicit user approval and review; merging code does not authorize execution-mode changes.
 - Do not enable autonomous or real-money trading.
 - Do not claim MT5, Telegram, or Ollama has been tested on the user's machine.
 - Keep dry-run, kill switch, and Demo-only protections intact.
 - Unknown account, data, approval, or execution state must fail closed.
 
-**Audit status:** the foundations listed in section 2 are implemented with offline regression coverage (260 tests, including the 42 account-isolation / D1-W1 / callback-authorization regressions and the 13 account-identity-collision regressions of this cycle); CI must be green on the exact pushed head of this audit's code line — verified after the final push. Environment-level verification (Windows, MT5, Telegram, Ollama, demo execution) remains the user's next milestone.
+**Audit status:** the merged code includes the core AI Gold Desk and read-only GEX committee evidence. The integrated PR head passed 267 Python tests and 40 GEX tests; the fresh post-merge Python CI run is pending verification. No MT5 terminal, Telegram bot, Ollama instance, live options feed, or Demo execution was tested in the user's environment. Complete the Demo forward-test checklist in `DEMO_MANUAL.md` before considering any execution mode beyond `signal_only`.
