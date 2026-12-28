@@ -1,5 +1,5 @@
 symbol: XAUUSD
-server_utc_offset_hours: 2   # فرق توقيت سيرفر الوسيط عن UTC، تأكد منه
+server_utc_offset_hours: 2
 max_tick_age_seconds: 60
 min_bars: 220
 risk_pct: 0.5
@@ -7,3 +7,29 @@ max_lot: 0.5
 max_spread_points: 50
 blackout_minutes: 45
 max_attempts_per_bar: 3
+
+# Safe defaults: analysis only. No order can be sent with these values.
+mode: signal_only
+dry_run: true
+kill_switch: true
+autonomous_enabled: false
+demo_only: true
+max_daily_loss_pct: 2.0
+max_drawdown_pct: 5.0
+max_open_positions: 1
+max_trades_per_day: 5
+approval_ttl_seconds: 90
+max_entry_drift_atr: 0.25
+min_rr: 1.5
+min_sl_atr: 0.8
+max_sl_atr: 3.0
+magic_number: 20251218
+deviation_points: 20
+
+# Broker calendar assumptions for D1/W1 continuity validation:
+# - server_observes_dst: true only when the broker server clock shifts with DST.
+# - calendar_holidays: broker-closed SERVER dates (YYYY-MM-DD) that are not
+#   weekends. There is no universal XAUUSD exchange calendar; unexplained gaps
+#   fail closed (DataError) until the closure is configured here.
+server_observes_dst: false
+calendar_holidays: []

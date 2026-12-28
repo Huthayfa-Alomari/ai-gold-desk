@@ -1,9 +1,9 @@
 """Prints Fibonacci setups for comparison with your drawing. Not a trade signal."""
 import time
 import MetaTrader5 as mt5
-from config.settings import load
-from market_data.engine import MarketData
-from strategies.fib import find_setup
+from settings import load
+from market_data_engine import MarketData
+from fib import find_setup
 
 data = MarketData(load())
 data.connect()

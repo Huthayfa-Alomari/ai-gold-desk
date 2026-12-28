@@ -3,14 +3,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import pandas as pd
-from strategies.fib import find_setup, last_break
+from fib import find_setup, last_break
 
 @dataclass(frozen=True)
 class Signal:
     side: str
     stop: float
     target: float
-    limit: float | None = None      # None = market at next open
+    limit: float | None = None
 
 def atr(df: pd.DataFrame) -> float:
     prev = df.close.shift()
@@ -42,7 +42,6 @@ def reversion(df, higher, offset=0):
     return Signal("BUY" if d > 0 else "SELL", float(stop), float(mid))
 
 def price_action(df, higher, offset=0):
-    """Engulfing candle at a 20-candle extreme, with the higher trend."""
     d, a, b = bias(higher), df.iloc[-2], df.iloc[-1]
     engulf = (a.close - a.open) * d < 0 and (b.close - a.open) * d > 0 and (b.open - a.close) * d <= 0
     tip = min(a.low, b.low) if d > 0 else max(a.high, b.high)
@@ -52,9 +51,8 @@ def price_action(df, higher, offset=0):
     return market(d, b.close, abs(b.close - tip) + 0.2 * atr(df))
 
 def fvg(df, side: int, max_age: int = 10):
-    """Newest untouched gap: (near edge, far edge)."""
     h, l = df.high.to_numpy(), df.low.to_numpy()
-    for i in range(len(df) - 1, len(df) - max_age, -1):
+    for i in range(len(df) - 1, max(1, len(df) - max_age), -1):
         near, far = (l[i], h[i - 2]) if side > 0 else (h[i], l[i - 2])
         after = l[i + 1:] if side > 0 else h[i + 1:]
         if (near - far) * side > 0 and all((x - near) * side > 0 for x in after):
@@ -62,7 +60,6 @@ def fvg(df, side: int, max_age: int = 10):
     return None
 
 def smc(df, higher, offset=0):
-    """Limit at a fresh FVG after BOS/CHoCH that agrees with the higher timeframe."""
     b, hb = last_break(df), last_break(higher)
     if not b or not hb or b.side != hb.side:
         return None
@@ -75,7 +72,7 @@ def smc(df, higher, offset=0):
     return Signal(b.side, stop, near + d * 2 * abs(near - stop), near)
 
 def silver_bullet(df, higher, offset=0):
-    """03, 10, 14 New York hour: liquidity sweep, then an FVG entry."""
+    """03, 10, 14 New York hour: liquidity sweep then FVG."""
     utc = datetime.fromtimestamp(int(df.time.iloc[-1]) - offset * 3600, timezone.utc)
     if utc.astimezone(ZoneInfo("America/New_York")).hour not in (3, 10, 14):
         return None
