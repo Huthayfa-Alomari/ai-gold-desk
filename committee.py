@@ -199,4 +199,3 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict |
         "verdict": effective_verdict,
         "final_decision": final_decision,
     }
-}
