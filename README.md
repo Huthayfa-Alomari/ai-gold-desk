@@ -54,7 +54,7 @@
 
 ## الاختبار
 
-260 اختباراً دون اتصال بأي خدمة: `python -m pytest -q`. CI يعمل على ويندوز مع كل push. راجع [docs/TESTING.md](docs/TESTING.md).
+267 اختباراً في آخر تشغيل متكامل موثق قبل الدمج: `python -m pytest -q`. يعاد تشغيل CI على `main` بعد الدمج؛ راجع حالة التشغيل في GitHub Actions. راجع [docs/TESTING.md](docs/TESTING.md).
 
 ## Gamma Exposure (اختياري)
 
