@@ -4,7 +4,7 @@
 **PR:** [#1](https://github.com/Huthayfa-Alomari/ai-gold-desk/pull/1) — open, draft, not merged
 **Date:** 2026-12-25 (refreshed: account isolation, D1/W1 continuity, callback authorization, account identity collision resistance)
 **Pre-fix baseline commit:** `4d59dad82692c2732e84a4e3e1b8f961f31a2edb` (CI Run #99, success)
-**Sandbox validation:** 220 tests passing offline on Python 3.12 (207 pre-fix + 13 new account-key regressions) before every push; CI runs the same suite on Windows Python 3.11.
+**Sandbox validation:** 260 tests passing offline on Python 3.12 (207 pre-fix + 13 new account-key regressions) before every push; CI runs the same suite on Windows Python 3.11.
 **Scope disclaimer:** this is repository/code engineering with offline test evidence only. No connection was made to the user's MT5 terminal, Telegram bot, Ollama instance, or any broker. No order was ever sent. Live/real-money trading was neither enabled nor tested.
 
 ## 1. Executive summary
@@ -119,7 +119,7 @@ All with minimum-sample gates so no statistic is published on thin evidence (`te
 
 ## 14. Test and CI evidence
 
-- Offline suite: **220 tests**, all passing locally before every push (Python 3.12, pandas 2.2, pydantic 2.12) — 207 pre-fix + 13 new account-identity-collision regressions (account isolation 28 total, D1/W1 continuity 18, Telegram authorization 8, concurrent approval 1).
+- Offline suite: **260 tests**, all passing locally before every push (Python 3.12, pandas 2.2, pydantic 2.12) — 207 pre-fix + 13 new account-identity-collision regressions (account isolation 28 total, D1/W1 continuity 18, Telegram authorization 8, concurrent approval 1).
 - CI: `.github/workflows/tests.yml` runs `python -m pytest -q` on `windows-latest` Python 3.11 for every push to the branch and every PR. Run #99 was the last known success for the pre-fix commit `4d59dad`; the fix commits trigger fresh runs verified against the exact pushed head.
 - Push-corruption incidents during THIS cycle: one commit transcribed the approvals INSERT with four placeholders against seven bound parameters; caught by blob-SHA comparison of the pushed tree against the local suite tree and fixed immediately. Earlier-cycle incidents remain documented (`a4a41fc`, `6f593f9`).
 

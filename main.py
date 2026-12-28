@@ -27,6 +27,7 @@ from committee import run_committee
 from contracts import FinalDecision, RiskDecision, validate_proposal_plan_binding
 from dashboard import write_dashboard
 from features import fvg_zones, fib_features, session_stats, structure_state
+from gamma_integration import GammaReportError, load_gamma_report
 from market_data_engine import DataError, MarketData, TIMEFRAMES, mt5, validate_mtf_sync
 from messages import daily_summary, expiry_notice, health_alert
 from news import CalendarError, ManualFileCalendar
@@ -182,6 +183,22 @@ def _research_evidence(frames: dict, now: datetime) -> dict:
                             "zone_alert": signal.zone_alert,
                             "reason": signal.reason})
     evidence["strategy_signals"] = signals
+
+    # Optional, read-only options analytics. A bad/stale report is omitted and
+    # never blocks the ordinary analysis path or changes the risk decision.
+    gex_path = os.getenv("GEX_REPORT_PATH", "").strip()
+    if gex_path:
+        try:
+            max_age = int(os.getenv("GEX_MAX_AGE_SECONDS", "1800"))
+            evidence["gamma_exposure"] = load_gamma_report(
+                gex_path, now=now, max_age_seconds=max_age
+            )
+        except (GammaReportError, ValueError):
+            evidence["gamma_exposure"] = {
+                "available": False,
+                "execution_eligible": False,
+                "reason": "report_unavailable_or_invalid",
+            }
     return evidence
 
 

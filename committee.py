@@ -130,8 +130,7 @@ def build_final_decision(verdict: dict, red_team: dict, *, ttl_seconds: int = 90
 
 
 def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict | None = None) -> dict:
-    """Run the specialist committee. `research` (backtest/performance stats)
-    is optional evidence consumed by the quantitative researcher school."""
+    """Run the committee; research evidence is shared with specialists and Red Team."""
     evidence = json.dumps({"market": data, "macro": macro,
                            "research": research or {}},
                           ensure_ascii=False, default=str)
@@ -172,7 +171,8 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict |
                   "Do not support a trade unless the evidence survives scrutiny.\n"
                   f"FIRST VIEWS: {json.dumps(first, ensure_ascii=False)}\n"
                   f"REVISED VIEWS: {json.dumps(second, ensure_ascii=False)}\n"
-                  f"MACRO: {json.dumps(macro, ensure_ascii=False)}")
+                  f"MACRO: {json.dumps(macro, ensure_ascii=False)}\n"
+                  f"FULL RESEARCH EVIDENCE (including optional GEX): {evidence}")
     red = deep_llm.with_structured_output(RedTeamReport).invoke(red_prompt)
 
     chair_prompt = ("You are the Chief Trading Officer. Weigh evidence quality, multi-timeframe alignment, revisions "

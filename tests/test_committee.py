@@ -26,7 +26,8 @@ class FakeLLM:
 
 def test_all_specialists_debate_and_red_team():
     quick, deep = FakeLLM(), FakeLLM()
-    result = run_committee({"H1": {"close": 2500}}, {"available": True}, quick, deep)
+    research = {"gamma_exposure": {"available": True, "regime": "POSITIVE_GAMMA", "execution_eligible": False}}
+    result = run_committee({"H1": {"close": 2500}}, {"available": True}, quick, deep, research=research)
     assert set(result["initial"]) == set(SCHOOLS)
     assert set(result["debate"]) == set(SCHOOLS)
     assert len(quick.calls) == 2 * len(SCHOOLS)
@@ -35,3 +36,5 @@ def test_all_specialists_debate_and_red_team():
     assert result["verdict"]["direction"] == "NONE"
     assert "PEER VIEWS" in quick.calls[len(SCHOOLS)][1]
     assert "REVISED VIEWS" in deep.calls[0][1]
+    assert "FULL RESEARCH EVIDENCE (including optional GEX)" in deep.calls[0][1]
+    assert '"gamma_exposure"' in deep.calls[0][1]
