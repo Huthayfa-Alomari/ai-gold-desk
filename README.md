@@ -54,7 +54,7 @@
 
 ## الاختبار
 
-267 اختباراً في آخر تشغيل متكامل موثق قبل الدمج: `python -m pytest -q`. يعاد تشغيل CI على `main` بعد الدمج؛ راجع حالة التشغيل في GitHub Actions. راجع [docs/TESTING.md](docs/TESTING.md).
+267 اختباراً دون اتصال بخدمات خارجية: `python -m pytest -q`. اجتاز التشغيل الكامل على `main` بعد الدمج. راجع [docs/TESTING.md](docs/TESTING.md) وروابط Actions. راجع [docs/TESTING.md](docs/TESTING.md).
 
 ## Gamma Exposure (اختياري)
 
