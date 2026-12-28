@@ -139,11 +139,16 @@ def test_meeting_approval_finishes_in_dry_run_without_order_send(monkeypatch):
     monkeypatch.setattr(main, "near_news", lambda _now: None)
     monkeypatch.setattr(main, "validate_mtf_sync", lambda _times: None)
     monkeypatch.setattr(main, "facts", lambda _frame: {"trend": {"atr14": 10.0}})
-    monkeypatch.setattr(main, "_research_evidence", lambda _frames, _now: {})
+    research_payload = {"gamma_exposure": {"available": True, "execution_eligible": False, "net_gex": 1200.0}}
+    observed_research = {}
+    monkeypatch.setattr(main, "_research_evidence", lambda _frames, _now: research_payload)
     monkeypatch.setattr(main, "macro_view", lambda _day: {"available": True})
     monkeypatch.setattr(main, "build_market_snapshot", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(main, "llm_clients", lambda: (object(), object()))
-    monkeypatch.setattr(main, "run_committee", lambda *a, **k: dict(committee_result))
+    def fake_committee(_market, _macro, _quick, _deep, research=None):
+        observed_research.update(research or {})
+        return dict(committee_result)
+    monkeypatch.setattr(main, "run_committee", fake_committee)
     monkeypatch.setattr(main, "update_dashboard", lambda **_kwargs: None)
 
     order_sends = []
@@ -151,6 +156,7 @@ def test_meeting_approval_finishes_in_dry_run_without_order_send(monkeypatch):
                         lambda request: order_sends.append(request))
 
     assert main.meeting() is True
+    assert observed_research["gamma_exposure"]["execution_eligible"] is False
     assert risk.plan_calls == 1
     assert telegram.approval is not None
     assert store.pending_count() == 0
