@@ -100,6 +100,39 @@ class TimeMachine:
             "outcome": (outcome or {}).get("outcome")})
         return record
 
+    def run_committee_experiment(self, experiment_id: str, decision: dict,
+                                 outcome: dict | None, *, as_of_ts: int,
+                                 arm: str, model_id: str = "",
+                                 horizon_bars: int = 100) -> dict:
+        """Persist a committee-replay decision and its post-hoc outcome.
+
+        The decision dict must already be point-in-time (the replay harness
+        enforces the no-look-ahead guard before the committee is invoked);
+        this method only records both sides with the experiment arm and
+        model identity in params for reproducible ablation comparisons.
+        """
+        record = {
+            "experiment_id": experiment_id,
+            "as_of": int(as_of_ts),
+            "decision": decision,
+            "outcome": outcome,
+            "run_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with self.store._connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO experiments(experiment_id, as_of, created_at, "
+                "decision_json, outcome_json, params_json) VALUES(?,?,?,?,?,?)",
+                (experiment_id, int(as_of_ts), time.time(),
+                 json.dumps(decision, ensure_ascii=False, allow_nan=False, default=str),
+                 json.dumps(outcome, ensure_ascii=False, allow_nan=False, default=str),
+                 json.dumps({"horizon_bars": horizon_bars, "arm": arm,
+                             "model_id": model_id, "kind": "committee_replay"})),
+            )
+        self.store.append_event("committee_replay_experiment", {
+            "experiment_id": experiment_id, "as_of": int(as_of_ts), "arm": arm,
+            "outcome": (outcome or {}).get("outcome")})
+        return record
+
     def replay(self, experiment_id: str) -> dict | None:
         """Reproduce the stored decision and outcome record exactly."""
         with self.store._connect() as db:
