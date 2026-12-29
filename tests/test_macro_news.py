@@ -92,7 +92,7 @@ def test_fetch_macro_news_fails_when_all_sources_are_unreachable():
 
 def test_analyze_macro_news_requires_ollama_and_valid_source_citations():
     item = NewsItem(
-        "N001", "Fed", "FOMC statement", "Policy rate unchanged",
+        "N001", "BLS", "Core CPI above market expectations", "Core CPI rose above consensus estimates and the US dollar strengthened after the release.",
         "https://www.federalreserve.gov/example",
         datetime.now(UTC).isoformat(),
     )
@@ -115,11 +115,13 @@ def test_analyze_macro_news_requires_ollama_and_valid_source_citations():
     assert result["provider"] == "ollama"
     assert result["source_ids"] == ["N001"]
     assert result["source_count"] == 1
+    assert result["evidence_sufficient"] is True
+    assert result["confidence"] <= 60
 
 
 def test_analyze_macro_news_rejects_unknown_sources_and_remote_models():
     item = NewsItem(
-        "N001", "Fed", "FOMC statement", "Policy rate unchanged",
+        "N001", "BLS", "Core CPI above market expectations", "Core CPI rose above consensus estimates and the US dollar strengthened after the release.",
         "https://www.federalreserve.gov/example",
         datetime.now(UTC).isoformat(),
     )
@@ -152,7 +154,79 @@ def test_macro_view_ollama_empty_feed_does_not_invent_a_direction(monkeypatch, t
     result = main.macro_view("2026-12-29")
     assert result["available"] is True
     assert result["provider"] == "official_rss"
-    assert result["rating"] == "NEUTRAL"
+    assert result["rating"] == "INSUFFICIENT_DATA"
     assert result["confidence"] == 0
     assert result["source_count"] == 0
+    assert result["evidence_sufficient"] is False
     assert "No fresh official" in result["decision"]
+
+
+def test_analysis_rejects_gdp_and_nominal_spending_as_gold_direction():
+    items = [
+        NewsItem(
+            "N001", "BEA", "Personal Income and Outlays, November 2026",
+            "Personal income rose 0.3%; personal consumption expenditures rose 0.4%.",
+            "https://www.bea.gov/news/example-pce",
+            datetime.now(UTC).isoformat(),
+        ),
+        NewsItem(
+            "N002", "BEA", "GDP third estimate: 4.3% annualized",
+            "Real GDP increased at a 4.3% annual rate in the third quarter.",
+            "https://www.bea.gov/news/example-gdp",
+            datetime.now(UTC).isoformat(),
+        ),
+        NewsItem(
+            "N003", "Federal Reserve", "Agencies release asset-size thresholds",
+            "Annual asset-size thresholds under CRA regulations.",
+            "https://www.federalreserve.gov/example-cra",
+            datetime.now(UTC).isoformat(),
+        ),
+    ]
+
+    class MustNotCallModel:
+        def complete(self, *args, **kwargs):
+            raise AssertionError("Model must not create a directional view without a catalyst")
+
+    result = analyze_macro_news(items, MustNotCallModel())
+    assert result["available"] is True
+    assert result["rating"] == "INSUFFICIENT_DATA"
+    assert result["confidence"] == 0
+    assert result["evidence_sufficient"] is False
+    assert result["relevant_source_ids"] == ["N001", "N002"]
+    assert result["excluded_source_ids"] == ["N003"]
+
+
+def test_fetch_macro_news_cleans_html_from_publisher_description():
+    from email.utils import format_datetime
+
+    now = datetime.now(UTC)
+    payload = _rss(
+        "CPI above expectations",
+        "https://www.bls.gov/example",
+        format_datetime(now),
+        "&lt;p&gt;Core CPI &lt;b&gt;rose&lt;/b&gt; above consensus.&lt;/p&gt;",
+    )
+    items = fetch_macro_news(
+        now=now,
+        feeds=[("BLS", "https://bls.example/rss")],
+        get=lambda *a, **k: FakeResponse(payload),
+    )
+    assert len(items) == 1
+    assert "<p>" not in items[0].summary
+    assert "<b>" not in items[0].summary
+    assert items[0].summary == "Core CPI rose above consensus."
+
+
+def test_hybrid_architecture_skips_macro_specialist_without_sufficient_evidence():
+    from committee import select_schools
+
+    schools = select_schools(
+        "C",
+        {
+            "available": True,
+            "rating": "INSUFFICIENT_DATA",
+            "evidence_sufficient": False,
+        },
+        research={},
+    )
+    assert "macro" not in schools
