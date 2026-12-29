@@ -86,7 +86,7 @@ def near_news(now: datetime):
 
 def macro_view(day: str) -> dict:
     """Source-backed macro context; Ollama summarizes official RSS evidence locally."""
-    cache = Path(f"macro_{day}_{LLM_PROVIDER}_v3.json")
+    cache = Path(f"macro_{day}_{LLM_PROVIDER}_v4.json")
     try:
         if cache.exists():
             cached = json.loads(cache.read_text(encoding="utf-8"))
