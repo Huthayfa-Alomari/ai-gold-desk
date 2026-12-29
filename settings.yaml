@@ -6,6 +6,11 @@ risk_pct: 0.5
 max_lot: 0.5
 max_spread_points: 50
 blackout_minutes: 45
+
+# Calendar source: manual (events.txt), json (calendar.json), or mt5.
+# MT5 mode requires the terminal to be connected already by MarketData.
+calendar_provider: manual
+calendar_json_path: calendar.json
 max_attempts_per_bar: 3
 
 # Safe defaults: analysis only. No order can be sent with these values.
