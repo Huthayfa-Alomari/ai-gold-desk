@@ -74,6 +74,9 @@ These are separate states:
 - If feeds respond but no fresh or sufficiently relevant evidence exists, the
   system returns `INSUFFICIENT_DATA`; it does not invent a neutral or directional
   macro narrative.
+- When `evidence_sufficient` is false, the macro specialist is deterministically
+  removed from round 1 and debate in committee architectures A, B and C. This is
+  a code-level omission, not merely an instruction asking the LLM to abstain.
 - If Ollama is unavailable or returns invalid/unsupported output, macro analysis
   is unavailable and the signal is blocked.
 - The macro-news feed does not create, update, or replace economic-calendar
