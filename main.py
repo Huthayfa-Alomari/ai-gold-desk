@@ -26,6 +26,7 @@ from dotenv import load_dotenv
 from committee import (AnalysisCache, CommitteeError, CommitteeExecutor,
                        CommitteeExecutorConfig, run_committee)
 from decision_journal import DecisionJournal, JournalError
+from learning import CalibrationAdvisor, SimilarCaseMemory
 from contracts import FinalDecision, RiskDecision, validate_proposal_plan_binding
 from dashboard import write_dashboard
 import health
@@ -55,6 +56,8 @@ EXECUTOR = CommitteeExecutor(CommitteeExecutorConfig(
     per_call_timeout_seconds=CFG.committee_call_timeout_seconds,
     max_retries=CFG.committee_retries))
 ANALYSIS_CACHE = AnalysisCache()
+CALIBRATION = CalibrationAdvisor(JOURNAL)
+CASE_MEMORY = SimilarCaseMemory(JOURNAL)
 TELEGRAM = TelegramBot(audit=STORE.append_event)
 RISK = RiskManager(CFG, DATA, STORE)
 GATEWAY = ExecutionGateway(CFG, RISK, STORE, TELEGRAM)
@@ -176,6 +179,27 @@ def _telegram_callback(action: str, approval_id: str, actor: str, approval_token
         TELEGRAM.send_text(f"تم تسجيل الموافقة، لكن فحص المخاطر منع التنفيذ:\n{exc}")
 
 
+def _learning_evidence(features: dict, as_of_ts: float) -> dict:
+    """Levels 2+3 (§8): calibration and analogue evidence for the committee.
+
+    Strictly read-only research input. Any failure degrades to an empty
+    dict — learning can never break the trading cycle — and the evidence
+    always carries its sample sizes and 'weigh, do not obey' framing.
+    """
+    try:
+        payload: dict = {}
+        calibration = CALIBRATION.evidence(as_of_ts)
+        if calibration.get("agents"):
+            payload["calibration"] = calibration
+        analogues = CASE_MEMORY.recall(features, as_of_ts)
+        if analogues is not None:
+            payload["similar_cases"] = analogues
+        return payload
+    except Exception as exc:                                   # noqa: BLE001 - guard
+        logging.warning("learning evidence unavailable: %s", exc)
+        return {}
+
+
 def _research_evidence(frames: dict, now: datetime) -> dict:
     """Feature + strategy evidence handed to the committee's quant school."""
     m15, h1, h4 = frames.get("M15"), frames.get("H1"), frames.get("H4")
@@ -215,6 +239,10 @@ def _research_evidence(frames: dict, now: datetime) -> dict:
                 "execution_eligible": False,
                 "reason": "report_unavailable_or_invalid",
             }
+
+    # Levels 2+3 learning evidence (§8): analyst calibration history and
+    # similar historical cases. Read-only, sample-gated, failure-tolerant.
+    evidence["learning"] = _learning_evidence(evidence, now.timestamp())
     return evidence
 
 
