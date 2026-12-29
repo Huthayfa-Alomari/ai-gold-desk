@@ -36,10 +36,12 @@ def test_fetch_macro_news_parses_fresh_rss_and_tolerates_partial_failure():
     from email.utils import format_datetime
 
     now = datetime.now(UTC)
+    # Scheduled macro releases are not guaranteed to occur every 48 hours.
+    # A five-day-old official item must remain eligible in the default window.
     payload = _rss(
         "Fed monetary policy update",
         "https://www.federalreserve.gov/example",
-        format_datetime(now),
+        format_datetime(now - timedelta(days=5)),
         "Official monetary policy release",
     )
 
@@ -65,7 +67,7 @@ def test_fetch_macro_news_discards_stale_or_undated_items():
     from email.utils import format_datetime
 
     now = datetime.now(UTC)
-    old = format_datetime(now - timedelta(days=5))
+    old = format_datetime(now - timedelta(days=8))
     xml = (
         "<rss><channel>"
         f"<item><title>Old</title><link>https://example.com/old</link><pubDate>{old}</pubDate></item>"
