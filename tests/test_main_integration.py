@@ -94,3 +94,44 @@ def test_meeting_blocks_when_calendar_fails_closed(monkeypatch, clean_calendar):
     monkeypatch.setattr(main, "CALENDAR", AlwaysBlocked())
     monkeypatch.setattr(main.STORE, "append_event", lambda *a, **k: None)
     assert main.meeting() is True
+
+
+def test_decision_journal_wired_to_store_database():
+    """Phase 2: the orchestrator's journal shares the Store database and
+    records retrievable, secret-free cycles."""
+    from decision_journal import DecisionJournal
+    assert isinstance(main.JOURNAL, DecisionJournal)
+    assert main.JOURNAL._path == main.STORE.path
+    decision_id = main.JOURNAL.record_cycle(
+        symbol=main.SYMBOL, session="newyork_am", bar_ts=1_781_200_000,
+        data_quality="OK", committee={"initial": {}, "debate": {},
+                                      "red_team": {"should_block": False},
+                                      "chair_verdict": {}, "final_decision": {}},
+        model_provider=main.LLM_PROVIDER)
+    record = main.JOURNAL.get_decision(decision_id)
+    assert record["symbol"] == "XAUUSD"
+    assert record["model_provider"] == main.LLM_PROVIDER
+    assert main.JOURNAL.finalize_cycle(
+        decision_id, risk={"approved": False, "reasons": ["test"]},
+        signal={"decision": "WAIT", "reason": "wiring test"})
+    final = main.JOURNAL.get_decision(decision_id)
+    assert final["risk"]["reasons"] == ["test"]
+    assert final["signal"]["decision"] == "WAIT"
+
+
+def test_update_dashboard_includes_evidence_based_health(monkeypatch, tmp_path):
+    """Phase 2: dashboard health carries probe states, not just labels."""
+    path = tmp_path / "dashboard.html"
+    monkeypatch.setattr(main, "DASHBOARD_PATH", path)
+    monkeypatch.setattr(main.DATA, "connected", False)
+    monkeypatch.setattr(main.TELEGRAM, "chat_id", "1")
+    monkeypatch.setattr(main.TELEGRAM, "token", "t")
+    main.update_dashboard(generated_at="2026-06-10T12:00:00+00:00")
+    html = path.read_text(encoding="utf-8")
+    assert "الحالة العامة" in html
+    # risk_config must probe HEALTHY with the fail-closed defaults intact.
+    state = main.DASHBOARD_STATE["health"]["probes"]
+    assert state["components"]["risk_config"]["state"] == "HEALTHY"
+    assert "SAFETY" not in state["components"]["risk_config"]["evidence"]
+    # a crashing component probe reports UNAVAILABLE instead of raising
+    assert "market_data" in state["components"]

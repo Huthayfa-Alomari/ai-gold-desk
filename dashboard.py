@@ -192,11 +192,19 @@ def render_html(state: dict) -> str:
         SECTION_TITLES["backtest"], f"<p class='muted'>{escape(backtest)}</p>"))
 
     health = state.get("health") or {}
+    probe_rows = []
+    probes = health.get("probes") or {}
+    if isinstance(probes, dict):
+        for name, comp in sorted((probes.get("components") or {}).items()):
+            probe_rows.append((f"فحص {name}",
+                               f"{comp.get('state', '—')} — {str(comp.get('evidence', ''))[:90]}"))
     parts.append(_section(SECTION_TITLES["health"], _kv([
+        ("الحالة العامة", _fmt((probes or {}).get("overall", "—"))),
         ("حالة MT5", _fmt(health.get("mt5"))),
         ("حالة Telegram", _fmt(health.get("telegram"))),
         ("مزود النماذج", _fmt(health.get("llm"))),
         ("آخر خطأ", str(health.get("last_error", "—"))[:120]),
+        *probe_rows,
     ])))
 
     audit_rows = [["الوقت (UTC)", "الحدث"]]

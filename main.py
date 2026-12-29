@@ -24,8 +24,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from committee import run_committee
+from decision_journal import DecisionJournal, JournalError
 from contracts import FinalDecision, RiskDecision, validate_proposal_plan_binding
 from dashboard import write_dashboard
+import health
 from features import fvg_zones, fib_features, session_stats, structure_state
 from gamma_integration import GammaReportError, load_gamma_report
 from market_data_engine import DataError, MarketData, TIMEFRAMES, mt5, validate_mtf_sync
@@ -38,7 +40,7 @@ from store import Store
 from strategies import build_default_strategies
 from strategies.base import StrategyContext
 from telegram_bot import TelegramBot
-from timezones import broker_day_key, broker_day_start_utc
+from timezones import broker_day_key, broker_day_start_utc, in_session
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -46,6 +48,7 @@ CFG = load()
 SYMBOL = CFG.symbol
 DATA = MarketData(CFG)
 STORE = Store()
+JOURNAL = DecisionJournal()
 TELEGRAM = TelegramBot(audit=STORE.append_event)
 RISK = RiskManager(CFG, DATA, STORE)
 GATEWAY = ExecutionGateway(CFG, RISK, STORE, TELEGRAM)
@@ -136,6 +139,13 @@ def update_dashboard(**partial) -> None:
         "telegram": "configured" if TELEGRAM.configured else "not configured",
         "llm": LLM_PROVIDER,
         "last_error": DASHBOARD_STATE.get("last_error", "none"),
+        "probes": health.collect({
+            "risk_config": lambda: health.check_risk_config(CFG),
+            "database": lambda: health.check_database(STORE.path),
+            "decision_journal": lambda: health.check_decision_journal(JOURNAL),
+            "market_data": lambda: health.check_market_data(DATA),
+            "calendar": lambda: health.check_calendar(CALENDAR),
+        }),
     }
     try:
         write_dashboard(DASHBOARD_PATH, DASHBOARD_STATE)
@@ -258,6 +268,25 @@ def meeting() -> bool:
     final_decision = FinalDecision.model_validate(result["final_decision"])
     STORE.append_event("committee_meeting", result)
     STORE.append_event("final_decision", final_decision.model_dump(mode="json"))
+    session_label = next((name for name in ("asia", "london", "newyork_am", "newyork_pm")
+                          if in_session(now, name)), "other")
+    decision_id = None
+    try:
+        decision_id = JOURNAL.record_cycle(
+            symbol=SYMBOL, session=session_label,
+            bar_ts=int(frames["H1"].time.iloc[-1]), data_quality="OK",
+            committee={"initial": result["initial"], "debate": result["debate"],
+                       "red_team": result["red_team"],
+                       "chair_verdict": result["chair_verdict"],
+                       "final_decision": result["final_decision"]},
+            model_provider=LLM_PROVIDER,
+            calendar_context=macro,
+        )
+        JOURNAL.attach_snapshot(decision_id, "market", market)
+        JOURNAL.attach_snapshot(decision_id, "features", research)
+        JOURNAL.attach_snapshot(decision_id, "macro", macro)
+    except JournalError as exc:
+        logging.error("Decision journal record failed: %s", exc)
 
     # Dashboard: agents, decision, structure and liquidity from the evidence.
     sessions = research.get("sessions") or {}
@@ -303,6 +332,11 @@ def meeting() -> bool:
         if TELEGRAM.configured:
             TELEGRAM.send_text(message + f"\nNO TRADE — {reason}")
         logging.info("NO TRADE — %s", reason)
+        if decision_id:
+            try:
+                JOURNAL.finalize_cycle(decision_id, risk={}, signal={"decision": "WAIT", "reason": reason})
+            except JournalError as exc:
+                logging.error("Decision journal finalize failed: %s", exc)
         return True
 
     try:
@@ -328,6 +362,13 @@ def meeting() -> bool:
         STORE.append_event("final_decision", rejected_final.model_dump(mode="json"))
         logging.warning("Risk Manager veto: %s", exc)
         STORE.append_event("risk_veto", {"reason": str(exc), "verdict": verdict})
+        if decision_id:
+            try:
+                JOURNAL.finalize_cycle(
+                    decision_id, risk=risk_decision.model_dump(mode="json"),
+                    signal={"decision": "WAIT", "reason": f"Risk Manager veto: {exc}"})
+            except JournalError as exc:
+                logging.error("Decision journal finalize failed: %s", exc)
         if TELEGRAM.configured:
             TELEGRAM.send_text(message + f"\nNO TRADE — Risk Manager veto: {exc}")
         return True
@@ -349,6 +390,17 @@ def meeting() -> bool:
 
     signal_id = uuid.uuid4().hex[:16]
     plan["signal_id"] = signal_id
+    if decision_id:
+        try:
+            JOURNAL.finalize_cycle(
+                decision_id, risk=risk_decision.model_dump(mode="json"),
+                signal={"decision": final_decision.decision, "signal_id": signal_id,
+                        "volume": float(plan["volume"]),
+                        "entry_reference": float(plan["entry_reference"]),
+                        "stop_loss": float(plan["stop_loss"]),
+                        "take_profit": float(plan["take_profit"])})
+        except JournalError as exc:
+            logging.error("Decision journal finalize failed: %s", exc)
     text = (
         message + f"\n\nالخطة: {plan['direction']} {plan['volume']} lot"
         + f"\nمرجع الدخول: {plan['entry_reference']:.3f}"
