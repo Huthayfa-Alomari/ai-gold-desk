@@ -142,8 +142,17 @@ def macro_view(day: str) -> dict:
 
 
 def llm_clients():
-    """LLM tier clients: local Ollama router or the TradingAgents provider."""
-    if LLM_PROVIDER in {"ollama", "router"}:
+    """Build committee clients; 'ollama' is local-only, 'router' may fall back."""
+    if LLM_PROVIDER == "ollama":
+        from llm_router import ModelRouter, default_providers
+        # Strict local mode: never send committee prompts to a hosted endpoint.
+        providers = [spec for spec in default_providers()
+                     if spec.name == "ollama"]
+        if not providers:
+            raise RuntimeError("local Ollama provider is not configured")
+        router = ModelRouter(providers=providers)
+        return router.client("quick"), router.client("deep")
+    if LLM_PROVIDER == "router":
         from llm_router import ModelRouter
         router = ModelRouter()
         return router.client("quick"), router.client("deep")
