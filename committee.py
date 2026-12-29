@@ -237,18 +237,25 @@ def _conditional_relevant(role: str, macro: dict, research: dict | None) -> bool
 
 def select_schools(architecture: str, macro: dict,
                    research: dict | None = None) -> dict[str, str]:
-    """School set for one committee run under the requested architecture."""
+    """Select specialists; omit macro from every architecture when evidence is insufficient."""
     if architecture == "A":
-        return dict(SCHOOLS)
-    if architecture == "B":
-        return dict(CONSOLIDATED_SCHOOLS)
-    if architecture == "C":
+        schools = dict(SCHOOLS)
+    elif architecture == "B":
+        schools = dict(CONSOLIDATED_SCHOOLS)
+    elif architecture == "C":
         schools = dict(HYBRID_CORE)
         for role, mandate in HYBRID_CONDITIONAL.items():
-            if _conditional_relevant(role, macro, research):
+            if role != "macro" and _conditional_relevant(role, macro, research):
                 schools[role] = mandate
-        return schools
-    raise ValueError(f"unknown committee architecture: {architecture!r}")
+    else:
+        raise ValueError(f"unknown committee architecture: {architecture!r}")
+
+    # This is a deterministic gate, not an instruction delegated to the LLM.
+    # Legacy macro payloads without the field retain prior behavior; explicit
+    # insufficiency removes the specialist from round 1 and debate in A/B/C.
+    if not _conditional_relevant("macro", macro, research):
+        schools.pop("macro", None)
+    return schools
 
 
 
