@@ -22,8 +22,9 @@ the separate local-first compatible-provider fallback path.
 
 When `LLM_PROVIDER=ollama`:
 
-1. Fetch recent RSS metadata from the Federal Reserve monetary-policy feed,
-   BLS CPI/employment/PPI feeds, and BEA releases.
+1. Fetch recent RSS metadata from Federal Reserve press releases, BLS CPI,
+   employment and PPI news-release feeds plus their official latest-number feeds,
+   and BEA releases.
 2. Normalize publication timestamps to UTC; discard undated, stale, future-dated
    and non-HTTP(S) items; deduplicate by canonical article URL.
 3. Pass only the source title, publisher description, timestamp and URL to the
@@ -33,7 +34,7 @@ When `LLM_PROVIDER=ollama`:
    returned by a non-Ollama provider. Committee prompts also remain local-only.
 5. Preserve the source evidence in the macro context supplied to the committee.
 
-The current ingestion window is 48 hours, request timeout is 8 seconds, and
+The current ingestion window is 7 days (168 hours), request timeout is 8 seconds, and
 successful macro summaries are cached for 15 minutes.
 
 ## Failure behavior
@@ -51,14 +52,26 @@ successful macro summaries are cached for 15 minutes.
 
 ## Sources
 
+- Federal Reserve all press releases RSS:
+  https://www.federalreserve.gov/feeds/press_all.xml
 - Federal Reserve monetary policy RSS:
   https://www.federalreserve.gov/feeds/press_monetary.xml
-- BLS CPI RSS:
+- BLS CPI news releases RSS:
   https://www.bls.gov/feed/cpi.rss
+- BLS CPI latest numbers RSS:
+  https://www.bls.gov/feed/cpi_latest.rss
 - BLS Employment Situation RSS:
   https://www.bls.gov/feed/empsit.rss
-- BLS PPI RSS:
+- BLS Current Employment Statistics latest numbers RSS:
+  https://www.bls.gov/feed/ces_latest.rss
+- BLS Current Population Survey latest numbers RSS:
+  https://www.bls.gov/feed/cps_latest.rss
+- BLS PPI news releases RSS:
   https://www.bls.gov/feed/ppi.rss
+- BLS PPI latest numbers RSS:
+  https://www.bls.gov/feed/ppi_latest.rss
+- BLS Principal Economic Indicators latest numbers RSS:
+  https://www.bls.gov/feed/bls_latest.rss
 - Bureau of Economic Analysis RSS:
   https://apps.bea.gov/rss/rss.xml
 
