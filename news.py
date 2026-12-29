@@ -195,19 +195,19 @@ class MT5CalendarProvider:
             raise CalendarError(
                 "NO TRADE: MT5 calendar provider requires the MetaTrader5 "
                 "package (Windows with a connected terminal)")
-        import time as _time
-        if not getattr(mt5, "initialize", lambda: False)():
-            raise CalendarError("NO TRADE: MT5 terminal not initialized")
-        try:
-            fetch = getattr(mt5, "economic_calendar_events", None)
-            if fetch is None:
-                raise CalendarError(
-                    "NO TRADE: this MetaTrader5 build has no economic "
-                    "calendar API; use another provider")
-            from_time = now - timedelta(hours=self.max_age_hours)
-            rows = fetch(_from=from_time, _to=now + timedelta(days=7)) or []
-        finally:
-            mt5.shutdown()
+        # The application owns the MT5 session through MarketData. Never call
+        # initialize()/shutdown() here: shutdown would disconnect the shared
+        # terminal and break the quote/candle pipeline.
+        terminal_info = getattr(mt5, "terminal_info", None)
+        if terminal_info is None or terminal_info() is None:
+            raise CalendarError("NO TRADE: MT5 terminal is not already connected")
+        fetch = getattr(mt5, "economic_calendar_events", None)
+        if fetch is None:
+            raise CalendarError(
+                "NO TRADE: this MetaTrader5 Python build exposes no economic "
+                "calendar API; configure manual or json calendar provider")
+        from_time = now - timedelta(hours=self.max_age_hours)
+        rows = fetch(_from=from_time, _to=now + timedelta(days=7)) or []
         events = []
         for row in rows:
             name = str(getattr(row, "name", "") or "").strip()
