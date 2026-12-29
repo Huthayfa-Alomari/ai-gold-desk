@@ -102,6 +102,7 @@ def test_meeting_approval_finishes_in_dry_run_without_order_send(monkeypatch):
         mode="semi_auto",
         dry_run=True,
         kill_switch=True,
+        committee_architecture="A",
         autonomous_enabled=False,
         max_open_positions=1,
         approval_ttl_seconds=90,

@@ -191,6 +191,67 @@ SCHOOLS = {
 }
 
 
+# ── Committee architectures (§4B) ─────────────────────────────────────
+# A: the original eight specialists (preserved until comparative testing
+#    proves a different design performs better).
+# B: four consolidated specialists, one per genuinely distinct evidence
+#    domain (the five candle-reading roles merge into one technical chair).
+# C: hybrid — a core always runs; conditionals run only when their
+#    evidence domain is present.
+CONSOLIDATED_SCHOOLS = {
+    "technical": ("You are the technical and market-structure specialist. Assess "
+                  "structure, confirmed BOS/CHoCH, liquidity, displacement, unfilled "
+                  "FVG, confirmed Fibonacci levels, multi-timeframe alignment, "
+                  "closed-candle price action and mean-reversion stretch as one "
+                  "integrated technical view. Never invent swings or levels."),
+    "macro": SCHOOLS["macro"],
+    "news": SCHOOLS["news"],
+    "quant": SCHOOLS["quant"],
+}
+
+HYBRID_CORE = {
+    "technical": CONSOLIDATED_SCHOOLS["technical"],
+    "quant": SCHOOLS["quant"],
+}
+HYBRID_CONDITIONAL = {
+    "macro": SCHOOLS["macro"],
+    "news": SCHOOLS["news"],
+    "smc_ict": SCHOOLS["smc_ict"],          # depth on demand: original specialist
+    "fibonacci": SCHOOLS["fibonacci"],
+}
+
+
+def _conditional_relevant(role: str, macro: dict, research: dict | None) -> bool:
+    """A conditional specialist runs only when its evidence domain exists."""
+    research = research or {}
+    if role == "macro":
+        return bool(macro.get("available"))
+    if role == "news":
+        return bool(research.get("news") or research.get("calendar"))
+    if role == "smc_ict":
+        return bool(research.get("structure_h1") or research.get("fvg_m15"))
+    if role == "fibonacci":
+        return bool(research.get("fib_m15"))
+    return False
+
+
+def select_schools(architecture: str, macro: dict,
+                   research: dict | None = None) -> dict[str, str]:
+    """School set for one committee run under the requested architecture."""
+    if architecture == "A":
+        return dict(SCHOOLS)
+    if architecture == "B":
+        return dict(CONSOLIDATED_SCHOOLS)
+    if architecture == "C":
+        schools = dict(HYBRID_CORE)
+        for role, mandate in HYBRID_CONDITIONAL.items():
+            if _conditional_relevant(role, macro, research):
+                schools[role] = mandate
+        return schools
+    raise ValueError(f"unknown committee architecture: {architecture!r}")
+
+
+
 def _dump(value):
     return value.model_dump() if hasattr(value, "model_dump") else dict(value)
 
@@ -262,7 +323,8 @@ def build_final_decision(verdict: dict, red_team: dict, *, ttl_seconds: int = 90
 
 def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict | None = None,
                   *, executor: CommitteeExecutor | None = None,
-                  cache: AnalysisCache | None = None, model_id: str = "") -> dict:
+                  cache: AnalysisCache | None = None, model_id: str = "",
+                  architecture: str = "A") -> dict:
     """Run the committee; research evidence is shared with specialists and Red Team.
 
     executor=None keeps the legacy sequential behaviour. With an executor,
@@ -272,6 +334,7 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict |
     analyst's previous report only when the evidence, model and prompt are
     byte-identical — any changed input is a guaranteed miss.
     """
+    schools = select_schools(architecture, macro, research)
     evidence = json.dumps({"market": data, "macro": macro,
                            "research": research or {}},
                           ensure_ascii=False, default=str)
@@ -323,10 +386,10 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict |
     # Round 1: independent specialist assessments, validated against shared contracts.
     round_one = fan_out(
         "round1",
-        [(role, round_one_call(role, mandate)) for role, mandate in SCHOOLS.items()],
+        [(role, round_one_call(role, mandate)) for role, mandate in schools.items()],
         key_parts_for=lambda role: (evidence, model_id, PROMPT_VERSION))
     initial = {}
-    for role in SCHOOLS:
+    for role in schools:
         raw = round_one[role]
         initial[role] = AgentReportContract(
             agent=role,
@@ -346,9 +409,9 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict |
         [(role, debate_call(role, mandate, first_json[role],
                             json.dumps({name: first[name] for name in first if name != role},
                                        ensure_ascii=False)))
-         for role, mandate in SCHOOLS.items()],
+         for role, mandate in schools.items()],
         key_parts_for=lambda role: (first_json[role], evidence, model_id, PROMPT_VERSION))
-    second = {role: round_two[role] for role in SCHOOLS}
+    second = {role: round_two[role] for role in schools}
 
     red_prompt = ("You are the independent Red Team / devil's advocate. Find specific reasons the gold setup "
                   "will fail. Inspect first-round and revised views, contradictions, stale data and missing evidence. "

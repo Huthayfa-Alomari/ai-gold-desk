@@ -31,6 +31,10 @@ class Settings(BaseModel):
     committee_max_workers: int = Field(default=8, ge=1, le=16)
     committee_call_timeout_seconds: float = Field(default=120, gt=0, le=1800)
     committee_retries: int = Field(default=1, ge=0, le=3)
+    # Committee architecture (§4B): A = eight original specialists,
+    # B = four consolidated, C = hybrid (core + conditional). The
+    # comparison experiments select this per run; production default A.
+    committee_architecture: Literal["A", "B", "C"] = "A"
     mode: Literal["signal_only", "semi_auto", "autonomous"] = "signal_only"
     dry_run: bool = True
     kill_switch: bool = True

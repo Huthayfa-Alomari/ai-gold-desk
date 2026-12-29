@@ -262,3 +262,48 @@ def test_cache_is_thread_safe_under_concurrent_store():
     for t in threads:
         t.join()
     assert not errors
+
+
+# ── committee architectures (§4B) ─────────────────────────────────────
+
+def test_architecture_a_is_the_original_eight():
+    llm = FakeStructured()
+    result = run_committee(market_ok(), macro_ok(), llm, llm, architecture="A")
+    assert list(result["initial"].keys()) == ROLES
+
+
+def test_architecture_b_runs_four_consolidated_specialists():
+    llm = FakeStructured()
+    result = run_committee(market_ok(), macro_ok(), llm, llm, architecture="B")
+    assert list(result["initial"].keys()) == ["technical", "macro", "news", "quant"]
+    assert llm.invocations() == 8               # 4 round1 + 4 debate
+
+
+def test_architecture_c_conditional_specialists_follow_evidence():
+    llm = FakeStructured()
+    rich_research = {"structure_h1": {"trend": "bull"}, "fib_m15": {"valid": True},
+                     "news": {"next": "NFP"}}
+    result = run_committee(market_ok(), macro_ok(), llm, llm,
+                           research=rich_research, architecture="C")
+    assert set(result["initial"].keys()) == {"technical", "quant", "macro",
+                                             "news", "smc_ict", "fibonacci"}
+    lean = run_committee(market_ok(), {"available": False}, FakeStructured(),
+                         FakeStructured(), research={}, architecture="C")
+    assert set(lean["initial"].keys()) == {"technical", "quant"}
+
+
+def test_unknown_architecture_rejected():
+    with pytest.raises(ValueError, match="architecture"):
+        run_committee(market_ok(), macro_ok(), FakeStructured(), FakeStructured(),
+                      architecture="Z")
+
+
+def test_all_architectures_preserve_veto_and_contracts():
+    """Red Team veto and the typed decision contract hold under every
+    architecture — parallelism/consolidation never weakens the decision."""
+    for arch in ("A", "B", "C"):
+        llm = FakeStructured()
+        result = run_committee(market_ok(), macro_ok(), llm, llm,
+                               architecture=arch)
+        assert "red_team" in result and "final_decision" in result
+        assert result["final_decision"]["decision"] in {"BUY", "SELL", "WAIT"}

@@ -298,7 +298,8 @@ def meeting() -> bool:
     try:
         result = run_committee(market, macro, quick, deep, research=research,
                                executor=EXECUTOR, cache=ANALYSIS_CACHE,
-                               model_id=LLM_PROVIDER)
+                               model_id=LLM_PROVIDER,
+                               architecture=CFG.committee_architecture)
     except CommitteeError as exc:
         message = f"NO TRADE: committee incomplete — {exc}"
         logging.error(message)
