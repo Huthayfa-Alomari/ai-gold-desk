@@ -99,3 +99,36 @@ def test_static_calendar_unchanged_for_deterministic_runs():
     future = datetime.now(UTC) + timedelta(hours=3)
     calendar = StaticCalendar([CalendarEvent(future, "NFP")])
     assert calendar.load() and calendar.risk_window(datetime.now(UTC)) is None
+
+
+def test_mt5_provider_reuses_existing_terminal_without_shutdown(monkeypatch):
+    """The calendar must not tear down the MT5 session owned by MarketData."""
+    import sys
+    from types import SimpleNamespace
+
+    future = datetime.now(UTC) + timedelta(hours=3)
+    calls = {"shutdown": 0, "fetch": 0}
+
+    def fetch(**kwargs):
+        calls["fetch"] += 1
+        return [SimpleNamespace(name="NFP", time=future.timestamp())]
+
+    fake_mt5 = SimpleNamespace(
+        terminal_info=lambda: object(),
+        economic_calendar_events=fetch,
+        shutdown=lambda: calls.__setitem__("shutdown", calls["shutdown"] + 1),
+    )
+    monkeypatch.setitem(sys.modules, "MetaTrader5", fake_mt5)
+    events = MT5CalendarProvider().load()
+    assert events[0].name == "NFP"
+    assert calls == {"shutdown": 0, "fetch": 1}
+
+
+def test_calendar_provider_settings_are_validated():
+    from settings import Settings
+
+    assert Settings().calendar_provider == "manual"
+    assert Settings(calendar_provider="json",
+                    calendar_json_path="data/calendar.json").calendar_json_path == "data/calendar.json"
+    with pytest.raises(ValueError):
+        Settings(calendar_provider="unknown")
