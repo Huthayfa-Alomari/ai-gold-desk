@@ -86,7 +86,7 @@ def near_news(now: datetime):
 
 def macro_view(day: str) -> dict:
     """Source-backed macro context; Ollama summarizes official RSS evidence locally."""
-    cache = Path(f"macro_{day}_{LLM_PROVIDER}_v2.json")
+    cache = Path(f"macro_{day}_{LLM_PROVIDER}_v3.json")
     try:
         if cache.exists():
             cached = json.loads(cache.read_text(encoding="utf-8"))
@@ -101,14 +101,18 @@ def macro_view(day: str) -> dict:
         if LLM_PROVIDER in {"ollama", "router"}:
             items = fetch_macro_news()
             if not items:
-                # Feeds responded, but no recent releases were published. Do not
-                # ask the model to invent a directional macro narrative.
+                # Sources responded, but there is no fresh evidence to support
+                # a macro direction. The rest of the committee may still assess
+                # technical evidence; the macro specialist must abstain.
                 result = {
                     "available": True, "provider": "official_rss",
-                    "rating": "NEUTRAL",
-                    "decision": "No fresh official macro releases in the lookback window; no directional macro conclusion.",
-                    "confidence": 0, "drivers": [], "risks": [],
+                    "rating": "INSUFFICIENT_DATA",
+                    "decision": "No fresh official macro evidence is available; no macro direction can be established.",
+                    "confidence": 0, "confidence_method": "not_assessed_insufficient_evidence",
+                    "drivers": [], "risks": ["No fresh macro evidence in the lookback window."],
                     "source_ids": [], "sources": [], "source_count": 0,
+                    "relevant_source_count": 0, "relevant_source_ids": [],
+                    "excluded_source_ids": [], "evidence_sufficient": False,
                     "uncertainty": "No recent source items were available.",
                 }
             else:
