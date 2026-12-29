@@ -94,3 +94,12 @@ def fibonacci(entry: int):
 STRATEGIES = {"trend": trend, "reversion": reversion, "price_action": price_action,
               "smc": smc, "silver_bullet": silver_bullet,
               "fib_063": fibonacci(0), "fib_078": fibonacci(1)}
+
+# Silver Bullet MGD research variants (§12.J): reversal-only, continuation-
+# only and combined — identical data/costs/outcome definitions via the
+# standard runner, statistics reported separately (never merged).
+try:
+    from strategies.silver_bullet_mgd.adapter import build_backtest_strategies
+    STRATEGIES.update(build_backtest_strategies())
+except ImportError:  # package unavailable (partial installs); keep base set
+    pass

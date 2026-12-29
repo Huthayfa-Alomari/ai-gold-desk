@@ -11,8 +11,10 @@ from .models import IfvgZone, MgdConfig
 
 
 class IfvgEngine:
-    def __init__(self, config: MgdConfig):
+    def __init__(self, config: MgdConfig,
+                 tf_seconds: tuple[int, int, int] = TF_SECONDS):
         self.cfg = config
+        self.tf_seconds = tuple(tf_seconds)
         self.zones: list[IfvgZone] = [IfvgZone(0, 0, 0.0, 0.0, 0) for _ in range(3)]
 
     def on_choch(self, engine: int, direction: int, all_records, now_utc: int) -> IfvgZone | None:
@@ -35,7 +37,7 @@ class IfvgEngine:
         for engine, zone in enumerate(self.zones):
             if zone.direction == 0:
                 continue
-            expiry = zone.t0 + self.cfg.ifvg_max_age_bars * TF_SECONDS[engine]
+            expiry = zone.t0 + self.cfg.ifvg_max_age_bars * self.tf_seconds[engine]
             if expiry < now_utc:
                 self.zones[engine] = IfvgZone(engine, 0, 0.0, 0.0, 0)
                 continue

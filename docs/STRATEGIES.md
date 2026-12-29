@@ -27,6 +27,44 @@ Checklist, every condition required, on closed candles only:
 
 Any missing condition returns no signal — no partial setups.
 
+## A2. Silver Bullet MGD — full research port (`strategies/silver_bullet_mgd/`)
+
+A faithful signal-only port of the supplied `Silver_Bullet_MGD_EA.mq5`
+analytical layer. Two INDEPENDENT setup models with separate statistics
+(never merged):
+
+- **Reversal** (c1..c6): inside a NY window → multi-source liquidity sweep
+  (HOD/LOD, PDH/PDL, Asia, London, optional EQH/EQL) with close-back
+  validation → displacement FVG after the sweep (M1 preferred) → CHoCH
+  confirmed AFTER the sweep → IFVG reclaim (or entry-mid touch) → price
+  back inside the entry zone.
+- **Continuation** (c1c..c3c): fresh same-day 5m/15m trend → eligible
+  same-direction FVG → price pulling back into it now; no FVG reuse.
+
+Research lifecycle (nine states): IDLE → SCANNING → BUILDING → ARMED →
+PENDING → RUNNING → CLOSED / INVALIDATED / EXPIRED. **ARMED is analytical
+only** — it never means an order exists. One reversal per sweep;
+continuation keys prevent FVG reuse; per-day (5) and per-window (2) caps.
+
+Preserved EA rules: displacement-average excludes the displacement candle
+(the 20 completed bars up to and including the pattern's oldest candle);
+pivot TIME watermarks (consumed pivots never revive; newest wins); BOS/CHoCH
+confirmed on closed bars with the confirmation instant; FVG states
+UNT/TOU/PF/FF/INV with aging and close-beyond invalidation; sweep violation
+(price accepting beyond the extreme clears the context).
+
+The MQL5 execution layer (CTrade, limit placement, lot sizing, trade sync)
+is deliberately NOT ported — sizing belongs to the independent RiskManager
+and `InpLiveTrade=true` is never honoured. The module has no order API of
+any kind (verified by regression tests scanning the package source).
+
+Backtest variants registered in `rules.STRATEGIES`:
+`silver_bullet_mgd`, `silver_bullet_mgd_reversal`,
+`silver_bullet_mgd_continuation` — identical data, costs and outcome
+definitions via the standard runner. Committee integration: the engine's
+structured evidence (`state/plan/satisfied/missing`) enters the research
+payload as `silver_bullet_mgd`; the committee may always reject it.
+
 ## B. Fibonacci Retracement (`strategies/fib_retracement.py`)
 
 1. **Directional zone**: D1/H4 structure defines the impulse direction

@@ -22,6 +22,7 @@ SECTION_TITLES = {
     "decision": "قرار اللجنة",
     "risk": "حالة الموافقة والمخاطر",
     "performance": "الأداء التاريخي",
+    "agent_performance": "أداء الوكلاء الأفراد",
     "backtest": "نتائج الباك-تست",
     "health": "صحة النظام",
     "audit": "سجل التدقيق",
@@ -186,6 +187,13 @@ def render_html(state: dict) -> str:
         ["أقصى تراجع (R)", _fmt(perf.get("max_dd_r"))],
         ["حجم العينة كافٍ", str(perf.get("sufficient", False))],
     ])))
+
+    agent_perf_html = str(state.get("agent_performance_html") or "")
+    if not agent_perf_html:
+        agent_perf_html = ("<p class='muted'>لا توجد عينات كافية بعد "
+                           "(الحد الأدنى 20 قراراً حاسماً لكل محلل).</p>")
+    parts.append(_section(SECTION_TITLES["agent_performance"],
+                          agent_perf_html))
 
     backtest = str(state.get("backtest_summary", "لا توجد نتائج باك-تست محفوظة."))
     parts.append(_section(

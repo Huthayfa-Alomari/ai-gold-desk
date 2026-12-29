@@ -27,6 +27,7 @@ from committee import (AnalysisCache, CommitteeError, CommitteeExecutor,
                        CommitteeExecutorConfig, run_committee)
 from decision_journal import DecisionJournal, JournalError
 from learning import CalibrationAdvisor, SimilarCaseMemory
+from agent_performance import AgentPerformance
 from contracts import FinalDecision, RiskDecision, validate_proposal_plan_binding
 from dashboard import write_dashboard
 import health
@@ -58,6 +59,7 @@ EXECUTOR = CommitteeExecutor(CommitteeExecutorConfig(
 ANALYSIS_CACHE = AnalysisCache()
 CALIBRATION = CalibrationAdvisor(JOURNAL)
 CASE_MEMORY = SimilarCaseMemory(JOURNAL)
+AGENT_PERF = AgentPerformance(JOURNAL)
 TELEGRAM = TelegramBot(audit=STORE.append_event)
 RISK = RiskManager(CFG, DATA, STORE)
 GATEWAY = ExecutionGateway(CFG, RISK, STORE, TELEGRAM)
@@ -156,6 +158,13 @@ def update_dashboard(**partial) -> None:
             "calendar": lambda: health.check_calendar(CALENDAR),
         }),
     }
+    # Read-only per-analyst performance (§6): suppressed below the sample
+    # gate, so an empty fragment simply hides the section.
+    try:
+        DASHBOARD_STATE["agent_performance_html"] = AGENT_PERF.render_html()
+    except Exception as exc:                                   # noqa: BLE001 - guard
+        logging.warning("agent performance report failed: %s", exc)
+        DASHBOARD_STATE.pop("agent_performance_html", None)
     try:
         write_dashboard(DASHBOARD_PATH, DASHBOARD_STATE)
     except OSError as exc:
@@ -239,6 +248,16 @@ def _research_evidence(frames: dict, now: datetime) -> dict:
                 "execution_eligible": False,
                 "reason": "report_unavailable_or_invalid",
             }
+
+    # Silver Bullet MGD structured evidence (§12.I): analytical setup state
+    # the committee may weigh or reject; it can never authorize a trade.
+    try:
+        from strategies.silver_bullet_mgd.adapter import evaluate_frames
+        mgd = evaluate_frames(frames)
+        if mgd is not None:
+            evidence["silver_bullet_mgd"] = mgd
+    except Exception as exc:                                   # noqa: BLE001 - guard
+        logging.warning("silver bullet mgd evidence unavailable: %s", exc)
 
     # Levels 2+3 learning evidence (§8): analyst calibration history and
     # similar historical cases. Read-only, sample-gated, failure-tolerant.

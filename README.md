@@ -54,7 +54,7 @@
 
 ## الاختبار
 
-267 اختباراً دون اتصال بخدمات خارجية: `python -m pytest -q`. اجتاز التشغيل الكامل على `main` بعد الدمج. راجع [docs/TESTING.md](docs/TESTING.md) وروابط Actions. راجع [docs/TESTING.md](docs/TESTING.md).
+404 اختبارات دون اتصال بخدمات خارجية: `python -m pytest -q`. راجع [docs/TESTING.md](docs/TESTING.md) وتقرير الترقية الكمّية [docs/QUANT_UPGRADE.md](docs/QUANT_UPGRADE.md) — تطبيع طوابع وقت الوسيط، سجل القرارات، توازي اللجنة بمعمارياتها الثلاث، إعادة التشغيل التاريخي والحذف، التعلّم (معايرة + ذاكرة حالات)، استراتيجية Silver Bullet MGD الكاملة، أداء الوكلاء الأفراد، مزوّدات التقويم، ونموذج تنفيذ الباك-تست.
 
 ## Gamma Exposure (اختياري)
 

@@ -14,10 +14,18 @@ TF_SECONDS = (60, 300, 900)                      # engines 0/1/2 = M1/M5/M15
 
 
 class FvgEngine:
-    """Per-timeframe FVG detection, state tracking and invalidation."""
+    """Per-timeframe FVG detection, state tracking and invalidation.
 
-    def __init__(self, config: MgdConfig):
+    tf_seconds: seconds per bar of engines 0/1/2 (default M1/M5/M15).
+    Research adapters may remap engines onto other bar sizes (e.g. an
+    M15/H4 backtest) — the RULES are timeframe-agnostic, only the timing
+    and aging arithmetic uses these values.
+    """
+
+    def __init__(self, config: MgdConfig,
+                 tf_seconds: tuple[int, int, int] = TF_SECONDS):
         self.cfg = config
+        self.tf_seconds = tuple(tf_seconds)
         self.records: list[FvgRecord] = []
         self._bars: list[list[tuple[int, float, float, float, float]]] = [[], [], []]
 
@@ -110,7 +118,7 @@ class FvgEngine:
                 continue
             if record.state.value > max_state.value:
                 continue
-            if record.t0 + max(min_tf_secs, TF_SECONDS[record.engine]) < not_before:
+            if record.t0 + max(min_tf_secs, self.tf_seconds[record.engine]) < not_before:
                 continue
             if require_displacement and not record.displacement:
                 continue

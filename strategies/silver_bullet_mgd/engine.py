@@ -23,12 +23,14 @@ WARMUP_M1_BARS = 200                             # structure/FVG/displacement hi
 
 
 class SilverBulletMgdEngine:
-    def __init__(self, config: MgdConfig | None = None):
+    def __init__(self, config: MgdConfig | None = None,
+                 tf_seconds: tuple[int, int, int] = TF_SECONDS):
         self.cfg = config or MgdConfig()
+        self.tf_secs = tuple(tf_seconds)
         self.liquidity = LiquidityEngine(self.cfg)
         self.structure = [StructureEngine(n) for n in self.cfg.swing_lens]
-        self.fvg = FvgEngine(self.cfg)
-        self.ifvg = IfvgEngine(self.cfg)
+        self.fvg = FvgEngine(self.cfg, self.tf_secs)
+        self.ifvg = IfvgEngine(self.cfg, self.tf_secs)
         self.sm = StateMachine(self.cfg)
         self.sweep = SweepState()
         self._m1: list[tuple[int, float, float, float, float]] = []
@@ -37,14 +39,18 @@ class SilverBulletMgdEngine:
         self._armed = False
 
     # ── public API ────────────────────────────────────────────────────
-    def load_tf_frames(self, frames: dict) -> None:
-        """Queue higher-timeframe bars (M5/M15) for confirmation-time feed.
+    def load_tf_frames(self, frames: dict,
+                       engine_map: dict[str, int] | None = None) -> None:
+        """Queue higher-timeframe bars for confirmation-time feed.
 
-        M1 bars are streamed via process_bar; M5/M15 arrive from the frames
-        dict and are only revealed to the engines once CLOSED (their close
-        time is reached by the streaming M1 clock).
+        M1 bars are streamed via process_bar; higher-TF bars arrive from
+        the frames dict and are only revealed to the engines once CLOSED
+        (their close time is reached by the streaming M1 clock). engine_map
+        overrides the default {"M5": 1, "M15": 2} for research adapters
+        that remap engines onto other bar sizes.
         """
-        for engine, tf in ((1, "M5"), (2, "M15")):
+        mapping = engine_map or {"M5": 1, "M15": 2}
+        for tf, engine in mapping.items():
             frame = frames.get(tf)
             if frame is None:
                 continue
@@ -90,7 +96,7 @@ class SilverBulletMgdEngine:
                 confirmed = [(t, o, h, l, c)]
             else:
                 due = [b for b in self._pending_tf[engine]
-                       if b[0] + TF_SECONDS[engine] <= t]
+                       if b[0] + self.tf_secs[engine] <= t]
                 confirmed = due
             for (bt, bo, bh, bl, bc) in confirmed:
                 broke = self.structure[engine].on_completed_bar(bt, bo, bh, bl, bc, t)
@@ -100,7 +106,7 @@ class SilverBulletMgdEngine:
                     self.ifvg.on_choch(engine, st.last_choch_dir, self.fvg.records, t)
 
         # 5) FVG state transitions + IFVG lifecycle on this M1 bar.
-        self.fvg.update_states(TF_SECONDS, t, h, l, c)
+        self.fvg.update_states(self.tf_secs, t, h, l, c)
         self.ifvg.update(t, h, l, c)
 
         # 6) Checklists.
