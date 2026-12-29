@@ -20,6 +20,9 @@ class Settings(BaseModel):
     # Broker-closed server dates (YYYY-MM-DD) that are NOT weekends, e.g.
     # Christmas/New Year closures. Unknown gaps fail closed (DataError).
     calendar_holidays: list[str] = Field(default_factory=list)
+    # Economic calendar source. MT5 requires an already-connected terminal.
+    calendar_provider: Literal["manual", "json", "mt5"] = "manual"
+    calendar_json_path: str = "calendar.json"
     max_tick_age_seconds: int = Field(default=60, gt=0)
     min_bars: int = Field(default=220, ge=200)
     risk_pct: float = Field(default=0.5, gt=0, le=2)
