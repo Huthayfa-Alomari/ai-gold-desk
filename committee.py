@@ -1,16 +1,147 @@
 """Multi-round AI trading committee with typed contracts and hard veto enforcement."""
 from __future__ import annotations
 
+import concurrent.futures
+import hashlib
 import json
+import threading
+import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
 from contracts import AgentReportContract, FinalDecision, TradeProposal
 
 Direction = Literal["BUY", "SELL", "NONE"]
+
+# Bump when any committee prompt changes: cached analyses are keyed on it,
+# so a prompt edit invalidates every cached report automatically.
+PROMPT_VERSION = "committee-v1"
+
+
+class CommitteeError(RuntimeError):
+    """A committee round could not be completed. Fails the cycle (no trade)."""
+
+
+# ─────────────────────────── parallel execution (§4A) ───────────────────────────
+
+@dataclass(frozen=True)
+class CommitteeExecutorConfig:
+    max_workers: int = 8
+    per_call_timeout_seconds: float = 120.0
+    max_retries: int = 1                      # extra attempts after a failure
+    retry_backoff_seconds: float = 2.0
+
+
+class CommitteeExecutor:
+    """Bounded-parallel, timeout-guarded LLM fan-out.
+
+    - Independent calls run on a shared thread pool (configurable width).
+    - The whole fan-out must finish within per_call_timeout_seconds
+      (wall clock, retries included); stragglers are cancelled best-effort
+      and reported as timeouts. Python threads cannot be force-interrupted,
+      so a straggler may finish in the background; its result is discarded.
+    - Each call retries provider failures (rate limits, transport errors)
+      up to max_retries with a short backoff.
+    - Aggregation is deterministic: results come back keyed in submission
+      order, and ANY failure (exception or timeout) raises CommitteeError
+      listing every failed key — an incomplete committee is never silently
+      treated as complete.
+    """
+
+    def __init__(self, config: CommitteeExecutorConfig | None = None):
+        self.config = config or CommitteeExecutorConfig()
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, self.config.max_workers),
+            thread_name_prefix="committee")
+
+    def _invoke_with_retries(self, fn: Callable[[], Any]) -> Any:
+        last: Exception | None = None
+        for attempt in range(1 + max(0, self.config.max_retries)):
+            if attempt:
+                time.sleep(self.config.retry_backoff_seconds)
+            try:
+                return fn()
+            except Exception as exc:                        # noqa: BLE001 - retried
+                last = exc
+        raise last if last else RuntimeError("committee call failed")
+
+    def invoke_all(self, calls: list[tuple[str, Callable[[], Any]]]) -> dict[str, Any]:
+        if not calls:
+            return {}
+        futures = {self._pool.submit(self._invoke_with_retries, fn): key
+                   for key, fn in calls}
+        done, not_done = concurrent.futures.wait(
+            futures, timeout=max(0.01, self.config.per_call_timeout_seconds))
+        results: dict[str, Any] = {}
+        failures: dict[str, str] = {}
+        for future in done:
+            key = futures[future]
+            try:
+                results[key] = future.result()
+            except Exception as exc:                        # noqa: BLE001 - reported
+                failures[key] = f"{type(exc).__name__}: {exc}"
+        for future in not_done:
+            future.cancel()
+            failures[futures[future]] = (
+                f"timeout after {self.config.per_call_timeout_seconds:g}s")
+        if failures:
+            detail = "; ".join(f"{key} -> {reason}" for key, reason in sorted(failures.items()))
+            raise CommitteeError(f"committee fan-out incomplete: {detail}")
+        return {key: results[key] for key, _ in calls}     # submission order
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+# ─────────────────────────── analysis caching (§4C) ───────────────────────────
+
+class AnalysisCache:
+    """Reuse an analyst report only when NOTHING it read has changed.
+
+    The cache key is a SHA-256 over (namespace, role, evidence, model id,
+    prompt version). Any new closed candle, market-structure change, news
+    or macro change, research-feature change, model swap or prompt edit
+    alters the evidence or a key component, so stale reuse is structurally
+    impossible — a miss, not a stale hit. Bounded LRU.
+    """
+
+    def __init__(self, max_entries: int = 128):
+        if max_entries < 1:
+            raise ValueError("max_entries must be >= 1")
+        self._max = max_entries
+        self._entries: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    @staticmethod
+    def _digest(*parts: Any) -> str:
+        canonical = json.dumps(parts, sort_keys=True, ensure_ascii=False,
+                               default=str, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def lookup(self, namespace: str, *key_parts: Any) -> dict[str, Any] | None:
+        key = self._digest(namespace, *key_parts)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            self._entries[key] = self._entries.pop(key)    # refresh LRU position
+            self.hits += 1
+            return entry
+
+    def store(self, namespace: str, report: dict[str, Any], *key_parts: Any) -> None:
+        key = self._digest(namespace, *key_parts)
+        with self._lock:
+            self._entries.pop(key, None)
+            self._entries[key] = report
+            while len(self._entries) > self._max:
+                self._entries.pop(next(iter(self._entries)))
 
 
 class AgentReport(BaseModel):
@@ -129,18 +260,74 @@ def build_final_decision(verdict: dict, red_team: dict, *, ttl_seconds: int = 90
         ).model_dump(mode="json")
 
 
-def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict | None = None) -> dict:
-    """Run the committee; research evidence is shared with specialists and Red Team."""
+def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict | None = None,
+                  *, executor: CommitteeExecutor | None = None,
+                  cache: AnalysisCache | None = None, model_id: str = "") -> dict:
+    """Run the committee; research evidence is shared with specialists and Red Team.
+
+    executor=None keeps the legacy sequential behaviour. With an executor,
+    the two independent analyst rounds fan out in parallel under a shared
+    timeout; any failed or timed-out analyst raises CommitteeError (the
+    cycle must not trade on an incomplete committee). cache reuses an
+    analyst's previous report only when the evidence, model and prompt are
+    byte-identical — any changed input is a guaranteed miss.
+    """
     evidence = json.dumps({"market": data, "macro": macro,
                            "research": research or {}},
                           ensure_ascii=False, default=str)
-    initial = {}
+
+    def round_one_call(role: str, mandate: str) -> Callable[[], dict]:
+        def call() -> dict:
+            prompt = (f"{mandate}\nAnalyse XAUUSD using ONLY the evidence below. NONE is valid. "
+                      "State concrete values in evidence; separate facts from assumptions. Do not propose prices yet.\n"
+                      f"EVIDENCE:\n{evidence}")
+            return _dump(quick_llm.with_structured_output(AgentReport).invoke(prompt))
+        return call
+
+    def debate_call(role: str, mandate: str, first_dump: str, peers_dump: str) -> Callable[[], dict]:
+        def call() -> dict:
+            prompt = (f"{mandate}\nYou are in a collaborative committee debate. Inspect the other specialists' "
+                      "actual claims, provide your strongest counterargument, answer their objections with evidence, "
+                      "and revise your stance only if persuaded. Do not conform just to create consensus. "
+                      "Use NONE if uncertain.\n"
+                      f"YOUR FIRST VIEW: {first_dump}\n"
+                      f"PEER VIEWS: {peers_dump}\n"
+                      f"MARKET EVIDENCE: {evidence}")
+            return _dump(quick_llm.with_structured_output(DebateReport).invoke(prompt))
+        return call
+
+    def fan_out(namespace: str, calls: list[tuple[str, Callable[[], dict]]],
+                key_parts_for) -> dict[str, dict]:
+        """Sequential legacy path or parallel executor path, with optional cache."""
+        if executor is None and cache is None:
+            return {key: call() for key, call in calls}
+        raw: dict[str, dict] = {}
+        to_invoke: list[tuple[str, Callable[[], dict]]] = []
+        for role, call in calls:
+            if cache is not None:
+                hit = cache.lookup(namespace, role, *key_parts_for(role))
+                if hit is not None:
+                    raw[role] = hit
+                    continue
+            to_invoke.append((role, call))
+        if to_invoke:
+            invoked = (executor.invoke_all(to_invoke) if executor is not None
+                       else {key: call() for key, call in to_invoke})
+            if cache is not None:
+                for role, _ in to_invoke:
+                    cache.store(namespace, invoked[role], role, *key_parts_for(role))
+            raw.update(invoked)
+        # Deterministic aggregation in submission (SCHOOLS) order.
+        return {role: raw[role] for role, _ in calls}
+
     # Round 1: independent specialist assessments, validated against shared contracts.
-    for role, mandate in SCHOOLS.items():
-        prompt = (f"{mandate}\nAnalyse XAUUSD using ONLY the evidence below. NONE is valid. "
-                  "State concrete values in evidence; separate facts from assumptions. Do not propose prices yet.\n"
-                  f"EVIDENCE:\n{evidence}")
-        raw = _dump(quick_llm.with_structured_output(AgentReport).invoke(prompt))
+    round_one = fan_out(
+        "round1",
+        [(role, round_one_call(role, mandate)) for role, mandate in SCHOOLS.items()],
+        key_parts_for=lambda role: (evidence, model_id, PROMPT_VERSION))
+    initial = {}
+    for role in SCHOOLS:
+        raw = round_one[role]
         initial[role] = AgentReportContract(
             agent=role,
             direction=raw["direction"],
@@ -153,18 +340,15 @@ def run_committee(data: dict, macro: dict, quick_llm, deep_llm, research: dict |
     first = initial
 
     # Round 2: every specialist challenges peers and records whether its view changed.
-    debated = {}
-    for role, mandate in SCHOOLS.items():
-        peers = {name: report for name, report in first.items() if name != role}
-        prompt = (f"{mandate}\nYou are in a collaborative committee debate. Inspect the other specialists' "
-                  "actual claims, provide your strongest counterargument, answer their objections with evidence, "
-                  "and revise your stance only if persuaded. Do not conform just to create consensus. "
-                  "Use NONE if uncertain.\n"
-                  f"YOUR FIRST VIEW: {json.dumps(first[role], ensure_ascii=False)}\n"
-                  f"PEER VIEWS: {json.dumps(peers, ensure_ascii=False)}\n"
-                  f"MARKET EVIDENCE: {evidence}")
-        debated[role] = quick_llm.with_structured_output(DebateReport).invoke(prompt)
-    second = {name: _dump(report) for name, report in debated.items()}
+    first_json = {role: json.dumps(first[role], ensure_ascii=False) for role in first}
+    round_two = fan_out(
+        "round2",
+        [(role, debate_call(role, mandate, first_json[role],
+                            json.dumps({name: first[name] for name in first if name != role},
+                                       ensure_ascii=False)))
+         for role, mandate in SCHOOLS.items()],
+        key_parts_for=lambda role: (first_json[role], evidence, model_id, PROMPT_VERSION))
+    second = {role: round_two[role] for role in SCHOOLS}
 
     red_prompt = ("You are the independent Red Team / devil's advocate. Find specific reasons the gold setup "
                   "will fail. Inspect first-round and revised views, contradictions, stale data and missing evidence. "

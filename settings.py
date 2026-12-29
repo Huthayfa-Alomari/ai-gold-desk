@@ -27,6 +27,10 @@ class Settings(BaseModel):
     max_spread_points: int = Field(default=50, gt=0)
     blackout_minutes: int = Field(default=45, ge=0)
     max_attempts_per_bar: int = Field(default=3, ge=1)
+    # Committee execution (§4): parallel analyst fan-out and call budget.
+    committee_max_workers: int = Field(default=8, ge=1, le=16)
+    committee_call_timeout_seconds: float = Field(default=120, gt=0, le=1800)
+    committee_retries: int = Field(default=1, ge=0, le=3)
     mode: Literal["signal_only", "semi_auto", "autonomous"] = "signal_only"
     dry_run: bool = True
     kill_switch: bool = True

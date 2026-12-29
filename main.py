@@ -23,7 +23,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from committee import run_committee
+from committee import (AnalysisCache, CommitteeError, CommitteeExecutor,
+                       CommitteeExecutorConfig, run_committee)
 from decision_journal import DecisionJournal, JournalError
 from contracts import FinalDecision, RiskDecision, validate_proposal_plan_binding
 from dashboard import write_dashboard
@@ -49,6 +50,11 @@ SYMBOL = CFG.symbol
 DATA = MarketData(CFG)
 STORE = Store()
 JOURNAL = DecisionJournal()
+EXECUTOR = CommitteeExecutor(CommitteeExecutorConfig(
+    max_workers=CFG.committee_max_workers,
+    per_call_timeout_seconds=CFG.committee_call_timeout_seconds,
+    max_retries=CFG.committee_retries))
+ANALYSIS_CACHE = AnalysisCache()
 TELEGRAM = TelegramBot(audit=STORE.append_event)
 RISK = RiskManager(CFG, DATA, STORE)
 GATEWAY = ExecutionGateway(CFG, RISK, STORE, TELEGRAM)
@@ -261,7 +267,19 @@ def meeting() -> bool:
         return True
 
     quick, deep = llm_clients()
-    result = run_committee(market, macro, quick, deep, research=research)
+    try:
+        result = run_committee(market, macro, quick, deep, research=research,
+                               executor=EXECUTOR, cache=ANALYSIS_CACHE,
+                               model_id=LLM_PROVIDER)
+    except CommitteeError as exc:
+        message = f"NO TRADE: committee incomplete — {exc}"
+        logging.error(message)
+        STORE.append_event("committee_failure", {"reason": str(exc)[:500]})
+        update_dashboard(news_status="لجنة غير مكتملة — لا تداول",
+                         generated_at=now.isoformat(timespec="seconds"))
+        if TELEGRAM.configured:
+            TELEGRAM.send_text(message)
+        return True
     result["market_snapshot"] = market_snapshot
     message = committee_summary(result)
     verdict = result["verdict"]
