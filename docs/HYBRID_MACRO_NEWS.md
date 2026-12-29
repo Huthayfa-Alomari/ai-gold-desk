@@ -11,8 +11,12 @@ OLLAMA_DEEP_MODEL=qwen2.5:14b-instruct
 ```
 
 The configured Ollama model must already be installed and running. AI Gold Desk
-does not download, install or launch Ollama. The existing TradingAgents workflow
-remains available with `LLM_PROVIDER=tradingagents`.
+does not download, install or launch Ollama. In `ollama` mode both committee
+models and macro-news analysis use the local Ollama service only; configured
+`OPENAI_COMPAT_*` credentials are ignored. If Ollama is unavailable, the cycle
+fails closed. The existing TradingAgents workflow remains available with
+`LLM_PROVIDER=tradingagents`. An explicit `LLM_PROVIDER=router` selection enables
+the separate local-first compatible-provider fallback path.
 
 ## Data path
 
@@ -26,7 +30,7 @@ When `LLM_PROVIDER=ollama`:
    local Ollama deep model.
 4. Require structured JSON with a constrained rating and source IDs. Reject
    invalid JSON, unknown source IDs, invalid confidence values, and any response
-   returned by a non-Ollama provider.
+   returned by a non-Ollama provider. Committee prompts also remain local-only.
 5. Preserve the source evidence in the macro context supplied to the committee.
 
 The current ingestion window is 48 hours, request timeout is 8 seconds, and
