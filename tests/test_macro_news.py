@@ -151,6 +151,16 @@ def test_macro_view_ollama_empty_feed_does_not_invent_a_direction(monkeypatch, t
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(main, "LLM_PROVIDER", "ollama")
     monkeypatch.setattr(main, "fetch_macro_news", lambda: [])
+    # A fresh old-version directional cache must not survive the rule change.
+    (tmp_path / "macro_2026-12-29_ollama_v3.json").write_text(
+        json.dumps({
+            "available": True,
+            "rating": "BULLISH",
+            "confidence": 85,
+            "generated_at": datetime.now(UTC).isoformat(),
+        }),
+        encoding="utf-8",
+    )
     result = main.macro_view("2026-12-29")
     assert result["available"] is True
     assert result["provider"] == "official_rss"
@@ -158,6 +168,7 @@ def test_macro_view_ollama_empty_feed_does_not_invent_a_direction(monkeypatch, t
     assert result["confidence"] == 0
     assert result["source_count"] == 0
     assert result["evidence_sufficient"] is False
+    assert (tmp_path / "macro_2026-12-29_ollama_v4.json").exists()
     assert "No fresh official" in result["decision"]
 
 
