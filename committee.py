@@ -245,7 +245,7 @@ def select_schools(architecture: str, macro: dict,
     elif architecture == "C":
         schools = dict(HYBRID_CORE)
         for role, mandate in HYBRID_CONDITIONAL.items():
-            if role != "macro" and _conditional_relevant(role, macro, research):
+            if _conditional_relevant(role, macro, research):
                 schools[role] = mandate
     else:
         raise ValueError(f"unknown committee architecture: {architecture!r}")
