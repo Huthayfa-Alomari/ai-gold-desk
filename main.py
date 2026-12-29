@@ -35,7 +35,7 @@ from features import fvg_zones, fib_features, session_stats, structure_state
 from gamma_integration import GammaReportError, load_gamma_report
 from market_data_engine import DataError, MarketData, TIMEFRAMES, mt5, validate_mtf_sync
 from messages import daily_summary, expiry_notice, health_alert
-from news import CalendarError, ManualFileCalendar
+from news import CalendarError, build_calendar
 from scanner import build_market_snapshot, facts
 from execution import ExecutionGateway, RiskManager, RiskRejected
 from settings import load
@@ -63,7 +63,9 @@ AGENT_PERF = AgentPerformance(JOURNAL)
 TELEGRAM = TelegramBot(audit=STORE.append_event)
 RISK = RiskManager(CFG, DATA, STORE)
 GATEWAY = ExecutionGateway(CFG, RISK, STORE, TELEGRAM)
-CALENDAR = ManualFileCalendar("events.txt")
+CALENDAR = (build_calendar("json", path=CFG.calendar_json_path)
+            if CFG.calendar_provider == "json"
+            else build_calendar(CFG.calendar_provider))
 STRATEGIES = build_default_strategies()
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "tradingagents").lower()
 DASHBOARD_PATH = Path(os.getenv("DASHBOARD_PATH", "dashboard.html"))
@@ -73,7 +75,7 @@ LAST_SUMMARY_DAY: str | None = None
 
 
 def near_news(now: datetime):
-    """Manual high-impact calendar; fail closed if absent, malformed or stale."""
+    """Configured high-impact calendar; fail closed if absent, malformed or stale."""
     try:
         return CALENDAR.risk_window(now, CFG.blackout_minutes)
     except CalendarError as exc:
