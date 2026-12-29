@@ -217,11 +217,12 @@ def test_fetch_macro_news_cleans_html_from_publisher_description():
     assert items[0].summary == "Core CPI rose above consensus."
 
 
-def test_hybrid_architecture_skips_macro_specialist_without_sufficient_evidence():
+@pytest.mark.parametrize("architecture", ["A", "B", "C"])
+def test_all_committee_architectures_skip_macro_without_sufficient_evidence(architecture):
     from committee import select_schools
 
     schools = select_schools(
-        "C",
+        architecture,
         {
             "available": True,
             "rating": "INSUFFICIENT_DATA",
@@ -230,3 +231,19 @@ def test_hybrid_architecture_skips_macro_specialist_without_sufficient_evidence(
         research={},
     )
     assert "macro" not in schools
+
+
+@pytest.mark.parametrize("architecture", ["A", "B", "C"])
+def test_all_committee_architectures_keep_macro_when_evidence_is_sufficient(architecture):
+    from committee import select_schools
+
+    schools = select_schools(
+        architecture,
+        {
+            "available": True,
+            "rating": "MIXED",
+            "evidence_sufficient": True,
+        },
+        research={},
+    )
+    assert "macro" in schools
