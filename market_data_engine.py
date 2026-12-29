@@ -24,11 +24,13 @@ All failures raise DataError so callers fail closed.
 """
 from __future__ import annotations
 
+import logging
 import time
 from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 
+from broker_time import BrokerClock, StampMode, TimestampAmbiguity, eu_dst_active
 from timezones import market_closed
 
 try:
@@ -66,6 +68,8 @@ FUTURE_TOLERANCE_SECONDS = 120
 DST_SHIFT_SECONDS = 3600    # tolerated only when cfg.server_observes_dst
 MTF_MAX_SKEW_SECONDS = 900
 
+logger = logging.getLogger(__name__)
+
 
 class DataError(RuntimeError):
     pass
@@ -76,21 +80,33 @@ class MarketData:
         self.cfg = cfg
         self.connected = False
         self._holidays: set[date] | None = None
+        # Broker timestamp normalization (Phase 1): every stamp entering the
+        # validation pipeline is converted to canonical UTC first. The live
+        # tick establishes the convention once; candles reuse it.
+        self._clock = BrokerClock(
+            base_offset_hours=getattr(cfg, "server_utc_offset_hours", 2),
+            server_observes_dst=getattr(cfg, "server_observes_dst", False),
+            mode=getattr(cfg, "timestamp_mode", "auto"),
+            tolerance_seconds=FUTURE_TOLERANCE_SECONDS,
+        )
+        self._convention: StampMode | None = None
 
     def _offset_seconds(self) -> int:
         return round(float(self.cfg.server_utc_offset_hours) * 3600)
 
     def _server_date(self, ts: int) -> date:
-        """Broker-server calendar date of a bar timestamp.
+        """Broker-server calendar date of a canonical-UTC timestamp.
 
-        The broker-server wall clock of the instant is ts + offset (the
-        configured server_utc_offset_hours). This is exact for wall-clock
-        stamped bars with non-negative offsets and for true-epoch stamped
-        bars with the configured offset; DST-shift boundary days can
-        classify one day early, which fails closed (unexplained gap).
+        Input MUST already be canonical UTC (see broker_time). The server
+        wall clock of the instant is ts + base offset (+3600 inside the EU
+        DST window when the server follows EU DST), so the calendar date is
+        exact for both stamp conventions across the whole year.
         """
-        return datetime.fromtimestamp(int(ts) + self._offset_seconds(),
-                                      tz=timezone.utc).date()
+        utc_ts = int(ts)
+        offset = self._offset_seconds()
+        if self._server_dst and eu_dst_active(utc_ts):
+            offset += DST_SHIFT_SECONDS
+        return datetime.fromtimestamp(utc_ts + offset, tz=timezone.utc).date()
 
     def connect(self) -> None:
         if not mt5.initialize():
@@ -126,12 +142,115 @@ class MarketData:
         self.connected = False
         self.connect()
 
+    # ── timestamp convention (Phase 1) ─────────────────────────────────
+    def _establish_tick_convention(self, stamp: float, now: float) -> StampMode:
+        """Detect the stamp convention from a live tick, once, then verify it.
+
+        A mid-session convention flip (broker restart with different server
+        time, or a torn feed) fails closed instead of being silently
+        re-interpreted.
+        """
+        if self._convention is not None:
+            normalized = self._clock.normalize_tick(stamp, self._convention, now)
+            if not (-self._clock.tol <= now - normalized
+                    <= self.cfg.max_tick_age_seconds + self._clock.tol):
+                raise DataError(
+                    f"Tick timestamps no longer match the established convention "
+                    f"({self._convention.value}); refusing to re-interpret mid-session. "
+                    f"raw_stamp={float(stamp):.0f} now={now:.0f} "
+                    f"configured_offset={self._offset_seconds()}s"
+                )
+            return self._convention
+        try:
+            mode, offset = self._clock.detect_tick(stamp, now, self.cfg.max_tick_age_seconds)
+        except TimestampAmbiguity as exc:
+            raise DataError(f"Stale or future quote under every supported timestamp "
+                            f"convention: {exc}") from None
+        self._convention = mode
+        logger.info(
+            "Broker timestamp convention detected: %s (effective offset %+ds); "
+            "raw tick stamp %.0f -> canonical UTC %.0f (configured base offset %+ds)",
+            mode.value, offset, float(stamp),
+            self._clock.normalize_tick(stamp, mode, now), self._offset_seconds(),
+        )
+        return mode
+
+    def _candle_convention(self, newest_stamp: float, now: float, tf_seconds: int) -> StampMode:
+        """Convention for a candle series.
+
+        Live path: the tick-established convention is verified against the
+        newest candle (a mismatch means the feed is inconsistent -> fail
+        closed). Offline path (research/backtest, no tick seen yet): prefer
+        the interpretation under which the newest closed bar is plausibly
+        fresh, UTC first — deterministic and backward compatible with the
+        existing offline fixtures.
+        """
+        clock = self._clock
+        if clock.mode == "utc_epoch":
+            return StampMode.UTC_EPOCH
+        if clock.mode == "server_wall_clock":
+            return StampMode.SERVER_WALL_CLOCK
+        limit = 2 * tf_seconds + clock.tol
+        if self._market_closed_or_holiday(now):
+            limit = 7 * DAY_SECONDS          # weekend / holiday relaxation
+        if self._convention is not None:
+            normalized = clock.normalize_stamp(newest_stamp, self._convention)
+            age = now - normalized
+            if -clock.tol <= age <= limit:
+                return self._convention
+            if age < -clock.tol:
+                # Future under the established convention: let the strict
+                # future-timestamp gate raise its established error.
+                return self._convention
+            raise DataError(
+                f"Candle timestamps are inconsistent with the tick-established "
+                f"convention ({self._convention.value}): newest raw stamp "
+                f"{float(newest_stamp):.0f} -> UTC {normalized:.0f}, age "
+                f"{age:.0f}s (plausible limit {limit}s). The feed may be "
+                f"mixing timestamp conventions."
+            )
+        # Candidate plausibility windows. UTC keeps the established skew
+        # tolerance; the wall-clock reading additionally requires a
+        # non-negative age — a CLOSED bar cannot open in the future under
+        # the true convention, and this is what disambiguates a genuinely
+        # future UTC stamp from a fresh wall-clock feed.
+        windows = {
+            StampMode.UTC_EPOCH: (-clock.tol, limit),
+            StampMode.SERVER_WALL_CLOCK: (0, limit),
+        }
+        matches = [
+            mode for mode, (lo, hi) in windows.items()
+            if lo <= now - clock.normalize_stamp(newest_stamp, mode) <= hi
+        ]
+        if not matches:
+            # No interpretation is fresh-plausible: the newest stamp is either
+            # beyond EVERY convention's future tolerance or stale under all of
+            # them. Fall through in UTC so the strict future/stale gates raise
+            # their established error contracts (with an offset hint appended
+            # for the wall-clock broker case).
+            logger.warning(
+                "Candle timestamps match no fresh-plausible convention (newest raw "
+                "stamp %.0f, raw age %+.0f)s; delegating to the future/stale gates "
+                "in UTC interpretation", float(newest_stamp), now - float(newest_stamp))
+            return StampMode.UTC_EPOCH
+        mode = matches[0]                    # deterministic UTC preference
+        logger.debug("Candle timestamp convention (no tick seen): %s", mode.value)
+        return mode
+
     def tick(self):
         tick = mt5.symbol_info_tick(self.cfg.symbol)
         if tick is None:
             raise DataError("No live tick received from MT5")
-        stamp = getattr(tick, "time_msc", 0) / 1000 if getattr(tick, "time_msc", 0) else tick.time
-        age = time.time() - float(stamp)
+        msc = getattr(tick, "time_msc", 0)
+        stamp = msc / 1000 if msc else tick.time
+        if msc and abs(float(tick.time) - msc / 1000.0) > 1.0:
+            raise DataError(
+                f"Tick time/time_msc are inconsistent: time={tick.time} "
+                f"time_msc={msc} (difference >1s)"
+            )
+        now = time.time()
+        convention = self._establish_tick_convention(float(stamp), now)
+        age = now - self._clock.normalize_tick(float(stamp), convention, now)
         if age > self.cfg.max_tick_age_seconds or age < -10:
             raise DataError(f"Stale or future quote: age={age:.1f}s")
         if not (float(tick.bid) > 0 and float(tick.ask) >= float(tick.bid)):
@@ -307,17 +426,39 @@ class MarketData:
         if not required.issubset(df.columns):
             raise DataError(f"MT5 response missing columns: {sorted(required - set(df.columns))}")
         df = df.sort_values("time").reset_index(drop=True)
+        now = time.time() if now_ts is None else float(now_ts)
+        seconds = TF_SECONDS[timeframe]
+        # Intraday bars must sit on ONE constant grid of the broker's own
+        # clock. Wall-clock brokers stamp on the SERVER grid, which as epoch
+        # residues is offset by server_utc_offset_hours (e.g. EET H4 bars at
+        # server 04:00 = 02:00 UTC = residue 7200) — so any single constant
+        # residue is legitimate; more than one is misalignment, except a
+        # DST hour pair on DST-following servers. D1/W1 grids are checked
+        # inside _validate_continuity.
+        if seconds < DAY_SECONDS:
+            residues = {int(t) % seconds for t in df.time}
+            if len(residues) > 1 and not (
+                    self._server_dst and self._residues_are_dst_pair(residues, seconds)):
+                raise DataError(
+                    f"Non-aligned {timeframe} bar timestamps: {len(residues)} distinct "
+                    f"grid residues {sorted(residues)[:4]} (expected one constant broker grid)"
+                )
+        # Normalize every stamp to canonical UTC BEFORE any time comparison:
+        # wall-clock brokers stamp ~2h ahead of UTC, which previously tripped
+        # the future/freshness gates (Phase 1 fix).
+        convention = self._candle_convention(float(df.time.iloc[-1]), now, seconds)
+        if convention is StampMode.SERVER_WALL_CLOCK:
+            df["time"] = self._clock.normalize_series(df.time.tolist(), convention)
         if df.time.duplicated().any():
             raise DataError(f"Duplicate {timeframe} candles detected at bar times "
                             f"{sorted(df.time[df.time.duplicated()].unique()[:3].tolist())}")
-        now = time.time() if now_ts is None else float(now_ts)
         if int(df.time.max()) > now + FUTURE_TOLERANCE_SECONDS:
-            raise DataError(f"Future {timeframe} bar timestamp {int(df.time.max())} > now+tolerance")
-        seconds = TF_SECONDS[timeframe]
-        # Intraday bars must sit on the timeframe grid; D1/W1 stamps are checked
-        # against the broker day/week grid inside _validate_continuity.
-        if seconds < DAY_SECONDS and (df.time % seconds != 0).any():
-            raise DataError(f"Non-aligned {timeframe} bar timestamps (not multiples of {seconds}s)")
+            raise DataError(
+                f"Future {timeframe} bar timestamp {int(df.time.max())} > now+tolerance "
+                f"(now={now:.0f}, configured server offset {self._offset_seconds()}s; if the "
+                f"broker stamps server wall-clock time, check server_utc_offset_hours/"
+                f"server_observes_dst, or set timestamp_mode=server_wall_clock)"
+            )
         self._validate_continuity(df, timeframe)
         for col in ("open", "high", "low", "close"):
             df[col] = pd.to_numeric(df[col], errors="coerce")

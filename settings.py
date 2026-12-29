@@ -12,6 +12,11 @@ class Settings(BaseModel):
     # server_observes_dst: true when the broker server clock shifts with DST
     # (EET-style brokers); D1/W1 spacings then tolerate the +/-3600s shift.
     server_observes_dst: bool = False
+    # How MT5 tick/candle timestamps are interpreted (Phase 1 broker-time
+    # normalization). "auto" detects the convention from the live tick and
+    # fails closed when ambiguous; the explicit values force one
+    # interpretation (still freshness-validated).
+    timestamp_mode: Literal["auto", "utc_epoch", "server_wall_clock"] = "auto"
     # Broker-closed server dates (YYYY-MM-DD) that are NOT weekends, e.g.
     # Christmas/New Year closures. Unknown gaps fail closed (DataError).
     calendar_holidays: list[str] = Field(default_factory=list)

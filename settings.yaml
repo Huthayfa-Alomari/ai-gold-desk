@@ -33,3 +33,10 @@ deviation_points: 20
 #   fail closed (DataError) until the closure is configured here.
 server_observes_dst: false
 calendar_holidays: []
+
+# How MT5 timestamps are interpreted before any freshness/future check.
+# auto: detect from the live tick (recommended; fails closed when ambiguous).
+# utc_epoch / server_wall_clock: force one interpretation explicitly.
+# MetaQuotes-Demo and most EET gold brokers stamp SERVER wall-clock time
+# (UTC+2 winter / UTC+3 summer), NOT true UTC epochs.
+timestamp_mode: auto
