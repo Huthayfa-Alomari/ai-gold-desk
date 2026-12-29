@@ -19,21 +19,35 @@ import requests
 
 logger = logging.getLogger(__name__)
 UTC = timezone.utc
-DEFAULT_LOOKBACK_HOURS = 48
+DEFAULT_LOOKBACK_HOURS = 24 * 7
 DEFAULT_TIMEOUT_SECONDS = 8
 MAX_DESCRIPTION_CHARS = 900
 
-# Primary sources only for the first iteration. Feed URLs are public and require
-# no API key. The calendar blackout remains a separate control.
+# Official primary-source feeds. News-release feeds are paired with BLS
+# latest-number feeds because scheduled releases are weekly or monthly. A
+# 48-hour window would often contain no observations. Each publication date
+# remains attached to its evidence for age-aware interpretation.
 DEFAULT_FEEDS = (
+    ("Federal Reserve - All Press Releases",
+     "https://www.federalreserve.gov/feeds/press_all.xml"),
     ("Federal Reserve - Monetary Policy",
      "https://www.federalreserve.gov/feeds/press_monetary.xml"),
-    ("BLS - CPI",
+    ("BLS - CPI News Releases",
      "https://www.bls.gov/feed/cpi.rss"),
-    ("BLS - Employment",
+    ("BLS - CPI Latest Numbers",
+     "https://www.bls.gov/feed/cpi_latest.rss"),
+    ("BLS - Employment Situation",
      "https://www.bls.gov/feed/empsit.rss"),
-    ("BLS - PPI",
+    ("BLS - Employment Latest Numbers",
+     "https://www.bls.gov/feed/ces_latest.rss"),
+    ("BLS - Labor Force Latest Numbers",
+     "https://www.bls.gov/feed/cps_latest.rss"),
+    ("BLS - PPI News Releases",
      "https://www.bls.gov/feed/ppi.rss"),
+    ("BLS - PPI Latest Numbers",
+     "https://www.bls.gov/feed/ppi_latest.rss"),
+    ("BLS - Principal Economic Indicators",
+     "https://www.bls.gov/feed/bls_latest.rss"),
     ("Bureau of Economic Analysis",
      "https://apps.bea.gov/rss/rss.xml"),
 )
