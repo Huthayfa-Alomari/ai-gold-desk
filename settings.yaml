@@ -6,6 +6,11 @@ risk_pct: 0.5
 max_lot: 0.5
 max_spread_points: 50
 blackout_minutes: 45
+
+# Calendar source: manual (events.txt), json (calendar.json), or mt5.
+# MT5 mode requires the terminal to be connected already by MarketData.
+calendar_provider: manual
+calendar_json_path: calendar.json
 max_attempts_per_bar: 3
 
 # Safe defaults: analysis only. No order can be sent with these values.
@@ -33,3 +38,10 @@ deviation_points: 20
 #   fail closed (DataError) until the closure is configured here.
 server_observes_dst: false
 calendar_holidays: []
+
+# How MT5 timestamps are interpreted before any freshness/future check.
+# auto: detect from the live tick (recommended; fails closed when ambiguous).
+# utc_epoch / server_wall_clock: force one interpretation explicitly.
+# MetaQuotes-Demo and most EET gold brokers stamp SERVER wall-clock time
+# (UTC+2 winter / UTC+3 summer), NOT true UTC epochs.
+timestamp_mode: auto

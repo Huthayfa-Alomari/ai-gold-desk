@@ -12,9 +12,17 @@ class Settings(BaseModel):
     # server_observes_dst: true when the broker server clock shifts with DST
     # (EET-style brokers); D1/W1 spacings then tolerate the +/-3600s shift.
     server_observes_dst: bool = False
+    # How MT5 tick/candle timestamps are interpreted (Phase 1 broker-time
+    # normalization). "auto" detects the convention from the live tick and
+    # fails closed when ambiguous; the explicit values force one
+    # interpretation (still freshness-validated).
+    timestamp_mode: Literal["auto", "utc_epoch", "server_wall_clock"] = "auto"
     # Broker-closed server dates (YYYY-MM-DD) that are NOT weekends, e.g.
     # Christmas/New Year closures. Unknown gaps fail closed (DataError).
     calendar_holidays: list[str] = Field(default_factory=list)
+    # Economic calendar source. MT5 requires an already-connected terminal.
+    calendar_provider: Literal["manual", "json", "mt5"] = "manual"
+    calendar_json_path: str = "calendar.json"
     max_tick_age_seconds: int = Field(default=60, gt=0)
     min_bars: int = Field(default=220, ge=200)
     risk_pct: float = Field(default=0.5, gt=0, le=2)
@@ -22,6 +30,14 @@ class Settings(BaseModel):
     max_spread_points: int = Field(default=50, gt=0)
     blackout_minutes: int = Field(default=45, ge=0)
     max_attempts_per_bar: int = Field(default=3, ge=1)
+    # Committee execution (§4): parallel analyst fan-out and call budget.
+    committee_max_workers: int = Field(default=8, ge=1, le=16)
+    committee_call_timeout_seconds: float = Field(default=120, gt=0, le=1800)
+    committee_retries: int = Field(default=1, ge=0, le=3)
+    # Committee architecture (§4B): A = eight original specialists,
+    # B = four consolidated, C = hybrid (core + conditional). The
+    # comparison experiments select this per run; production default A.
+    committee_architecture: Literal["A", "B", "C"] = "A"
     mode: Literal["signal_only", "semi_auto", "autonomous"] = "signal_only"
     dry_run: bool = True
     kill_switch: bool = True

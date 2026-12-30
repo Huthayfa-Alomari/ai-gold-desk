@@ -22,6 +22,7 @@ SECTION_TITLES = {
     "decision": "قرار اللجنة",
     "risk": "حالة الموافقة والمخاطر",
     "performance": "الأداء التاريخي",
+    "agent_performance": "أداء الوكلاء الأفراد",
     "backtest": "نتائج الباك-تست",
     "health": "صحة النظام",
     "audit": "سجل التدقيق",
@@ -187,16 +188,31 @@ def render_html(state: dict) -> str:
         ["حجم العينة كافٍ", str(perf.get("sufficient", False))],
     ])))
 
+    agent_perf_html = str(state.get("agent_performance_html") or "")
+    if not agent_perf_html:
+        agent_perf_html = ("<p class='muted'>لا توجد عينات كافية بعد "
+                           "(الحد الأدنى 20 قراراً حاسماً لكل محلل).</p>")
+    parts.append(_section(SECTION_TITLES["agent_performance"],
+                          agent_perf_html))
+
     backtest = str(state.get("backtest_summary", "لا توجد نتائج باك-تست محفوظة."))
     parts.append(_section(
         SECTION_TITLES["backtest"], f"<p class='muted'>{escape(backtest)}</p>"))
 
     health = state.get("health") or {}
+    probe_rows = []
+    probes = health.get("probes") or {}
+    if isinstance(probes, dict):
+        for name, comp in sorted((probes.get("components") or {}).items()):
+            probe_rows.append((f"فحص {name}",
+                               f"{comp.get('state', '—')} — {str(comp.get('evidence', ''))[:90]}"))
     parts.append(_section(SECTION_TITLES["health"], _kv([
+        ("الحالة العامة", _fmt((probes or {}).get("overall", "—"))),
         ("حالة MT5", _fmt(health.get("mt5"))),
         ("حالة Telegram", _fmt(health.get("telegram"))),
         ("مزود النماذج", _fmt(health.get("llm"))),
         ("آخر خطأ", str(health.get("last_error", "—"))[:120]),
+        *probe_rows,
     ])))
 
     audit_rows = [["الوقت (UTC)", "الحدث"]]

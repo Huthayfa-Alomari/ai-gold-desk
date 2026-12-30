@@ -72,9 +72,17 @@ def smc(df, higher, offset=0):
     return Signal(b.side, stop, near + d * 2 * abs(near - stop), near)
 
 def silver_bullet(df, higher, offset=0):
-    """03, 10, 14 New York hour: liquidity sweep then FVG."""
-    utc = datetime.fromtimestamp(int(df.time.iloc[-1]) - offset * 3600, timezone.utc)
-    if utc.astimezone(ZoneInfo("America/New_York")).hour not in (3, 10, 14):
+    """03, 10, 14 New York hour: liquidity sweep then FVG.
+
+    `offset` is accepted solely for the shared rules interface (engine.run
+    passes it to every strategy) and is deliberately UNUSED: candle
+    timestamps are canonical UTC epoch seconds once they leave
+    MarketData.candles() (P0 contract), so subtracting a broker offset here
+    would shift the New York window check by 2-3 hours.
+    """
+    ny = datetime.fromtimestamp(int(df.time.iloc[-1]), timezone.utc).astimezone(
+        ZoneInfo("America/New_York"))
+    if ny.hour not in (3, 10, 14):
         return None
     d = bias(higher)
     recent, before = df.iloc[-6:], df.iloc[-26:-6]
@@ -94,3 +102,12 @@ def fibonacci(entry: int):
 STRATEGIES = {"trend": trend, "reversion": reversion, "price_action": price_action,
               "smc": smc, "silver_bullet": silver_bullet,
               "fib_063": fibonacci(0), "fib_078": fibonacci(1)}
+
+# Silver Bullet MGD research variants (§12.J): reversal-only, continuation-
+# only and combined — identical data/costs/outcome definitions via the
+# standard runner, statistics reported separately (never merged).
+try:
+    from strategies.silver_bullet_mgd.adapter import build_backtest_strategies
+    STRATEGIES.update(build_backtest_strategies())
+except ImportError:  # package unavailable (partial installs); keep base set
+    pass

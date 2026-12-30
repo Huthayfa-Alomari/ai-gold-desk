@@ -161,7 +161,7 @@ def test_session_stats_buckets_by_new_york_day():
         c = 2010.0 + i * 0.25
         rows.append((t, c - 0.4, c + 0.4, c - 0.5, c, 100))
     df = frame(rows)
-    stats = session_stats(df, server_utc_offset_hours=0.0)
+    stats = session_stats(df)
     assert stats["ny_day"] == "2026-06-10"
     # Prior-day extremes from the full June 9 NY day.
     prior = stats["prior_day"]
@@ -188,7 +188,7 @@ def test_session_stats_resets_across_days_and_respects_dST_bucket():
         t = start + i * 900
         c = 2050.0 + i * 0.1
         rows.append((t, c - 0.2, c + 0.2, c - 0.3, c, 100))
-    stats = session_stats(frame(rows), server_utc_offset_hours=0.0)
+    stats = session_stats(frame(rows))
     assert stats["ny_day"] == "2026-03-10"
     london = stats["london_session"]  # 02:00-05:00 NY = 06:00-09:00 UTC
     assert london["bars"] == 4

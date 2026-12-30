@@ -15,6 +15,19 @@ SLIPPAGE, COMMISSION, SWAP_PER_DAY = 0.05, 0.07, 0.0
 
 argv = [a for a in sys.argv[1:] if not a.startswith("--")]
 managed = "--managed" in sys.argv
+# Execution scenario (§10): baseline reproduces the historical constants;
+# conservative/optimistic form the stress ladder. All from execution_model.
+scenario_name = "baseline"
+for arg in sys.argv[1:]:
+    if arg.startswith("--scenario="):
+        scenario_name = arg.split("=", 1)[1]
+from execution_model import SCENARIOS
+if scenario_name not in SCENARIOS:
+    raise SystemExit(f"unknown scenario {scenario_name!r}; "
+                     f"choose from {sorted(SCENARIOS)}")
+scenario = SCENARIOS[scenario_name]
+SLIPPAGE = scenario.slippage.value
+COMMISSION = scenario.commission.value
 cfg = load()
 bars = int(argv[0]) if argv else 30000
 data = MarketData(cfg)
@@ -58,4 +71,6 @@ for name, strategy in STRATEGIES.items():
     print(name, "done")
 summary = pd.DataFrame(rows)
 summary.to_csv("backtest_summary.csv", index=False)
-print(f"spread={spread:.2f} managed={managed}\n{summary.to_string(index=False)}")
+print(f"spread={spread:.2f} managed={managed} scenario={scenario_name} "
+      f"(slippage={SLIPPAGE:.2f} commission={COMMISSION:.2f} "
+      f"provenance={scenario.provenance()})\n{summary.to_string(index=False)}")

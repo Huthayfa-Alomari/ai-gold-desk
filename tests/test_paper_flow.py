@@ -102,6 +102,7 @@ def test_meeting_approval_finishes_in_dry_run_without_order_send(monkeypatch):
         mode="semi_auto",
         dry_run=True,
         kill_switch=True,
+        committee_architecture="A",
         autonomous_enabled=False,
         max_open_positions=1,
         approval_ttl_seconds=90,
@@ -145,7 +146,7 @@ def test_meeting_approval_finishes_in_dry_run_without_order_send(monkeypatch):
     monkeypatch.setattr(main, "macro_view", lambda _day: {"available": True})
     monkeypatch.setattr(main, "build_market_snapshot", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(main, "llm_clients", lambda: (object(), object()))
-    def fake_committee(_market, _macro, _quick, _deep, research=None):
+    def fake_committee(_market, _macro, _quick, _deep, research=None, **kwargs):
         observed_research.update(research or {})
         return dict(committee_result)
     monkeypatch.setattr(main, "run_committee", fake_committee)

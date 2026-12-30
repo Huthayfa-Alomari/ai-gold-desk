@@ -23,14 +23,22 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from committee import run_committee
+from committee import (AnalysisCache, CommitteeError, CommitteeExecutor,
+                       CommitteeExecutorConfig, run_committee)
+from decision_journal import DecisionJournal, JournalError
+from learning import CalibrationAdvisor, SimilarCaseMemory
+from agent_performance import AgentPerformance
 from contracts import FinalDecision, RiskDecision, validate_proposal_plan_binding
 from dashboard import write_dashboard
-from features import fvg_zones, fib_features, session_stats, structure_state
+import health
+from features import (canonical_bar_display, fvg_zones, fib_features,
+                      session_stats, structure_state)
 from gamma_integration import GammaReportError, load_gamma_report
 from market_data_engine import DataError, MarketData, TIMEFRAMES, mt5, validate_mtf_sync
 from messages import daily_summary, expiry_notice, health_alert
-from news import CalendarError, ManualFileCalendar
+from news import CalendarError, build_calendar
+from llm_router import ModelRouter, default_providers
+from macro_news import MacroNewsError, analyze_macro_news, fetch_macro_news
 from scanner import build_market_snapshot, facts
 from execution import ExecutionGateway, RiskManager, RiskRejected
 from settings import load
@@ -38,7 +46,7 @@ from store import Store
 from strategies import build_default_strategies
 from strategies.base import StrategyContext
 from telegram_bot import TelegramBot
-from timezones import broker_day_key, broker_day_start_utc
+from timezones import broker_day_key, broker_day_start_utc, in_session
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -46,10 +54,21 @@ CFG = load()
 SYMBOL = CFG.symbol
 DATA = MarketData(CFG)
 STORE = Store()
+JOURNAL = DecisionJournal()
+EXECUTOR = CommitteeExecutor(CommitteeExecutorConfig(
+    max_workers=CFG.committee_max_workers,
+    per_call_timeout_seconds=CFG.committee_call_timeout_seconds,
+    max_retries=CFG.committee_retries))
+ANALYSIS_CACHE = AnalysisCache()
+CALIBRATION = CalibrationAdvisor(JOURNAL)
+CASE_MEMORY = SimilarCaseMemory(JOURNAL)
+AGENT_PERF = AgentPerformance(JOURNAL)
 TELEGRAM = TelegramBot(audit=STORE.append_event)
 RISK = RiskManager(CFG, DATA, STORE)
 GATEWAY = ExecutionGateway(CFG, RISK, STORE, TELEGRAM)
-CALENDAR = ManualFileCalendar("events.txt")
+CALENDAR = (build_calendar("json", path=CFG.calendar_json_path)
+            if CFG.calendar_provider == "json"
+            else build_calendar(CFG.calendar_provider))
 STRATEGIES = build_default_strategies()
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "tradingagents").lower()
 DASHBOARD_PATH = Path(os.getenv("DASHBOARD_PATH", "dashboard.html"))
@@ -59,7 +78,7 @@ LAST_SUMMARY_DAY: str | None = None
 
 
 def near_news(now: datetime):
-    """Manual high-impact calendar; fail closed if absent, malformed or stale."""
+    """Configured high-impact calendar; fail closed if absent, malformed or stale."""
     try:
         return CALENDAR.risk_window(now, CFG.blackout_minutes)
     except CalendarError as exc:
@@ -67,31 +86,78 @@ def near_news(now: datetime):
 
 
 def macro_view(day: str) -> dict:
-    cache = Path(f"macro_{day}.json")
-    if cache.exists():
-        try:
-            cached = json.loads(cache.read_text(encoding="utf-8"))
-            if cached.get("available"):
-                return cached
-        except (OSError, json.JSONDecodeError):
-            cache.unlink(missing_ok=True)
+    """Source-backed macro context; Ollama summarizes official RSS evidence locally."""
+    cache = Path(f"macro_{day}_{LLM_PROVIDER}_v4.json")
     try:
-        from tradingagents.default_config import DEFAULT_CONFIG
-        from tradingagents.graph.trading_graph import TradingAgentsGraph
-        graph = TradingAgentsGraph(selected_analysts=("news",), config=DEFAULT_CONFIG.copy())
-        state, rating = graph.propagate("XAUUSD", day)
-        result = {"available": True, "rating": str(rating),
-                  "decision": str(state.get("final_trade_decision", ""))[:2500]}
+        if cache.exists():
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            generated = datetime.fromisoformat(cached.get("generated_at", ""))
+            age = (datetime.now(timezone.utc) - generated).total_seconds()
+            if cached.get("available") and 0 <= age <= 900:
+                return cached
+    except (OSError, ValueError, TypeError):
+        pass
+
+    try:
+        if LLM_PROVIDER in {"ollama", "router"}:
+            items = fetch_macro_news()
+            if not items:
+                # Sources responded, but there is no fresh evidence to support
+                # a macro direction. The rest of the committee may still assess
+                # technical evidence; the macro specialist must abstain.
+                result = {
+                    "available": True, "provider": "official_rss",
+                    "rating": "INSUFFICIENT_DATA",
+                    "decision": "No fresh official macro evidence is available; no macro direction can be established.",
+                    "confidence": 0, "confidence_method": "not_assessed_insufficient_evidence",
+                    "drivers": [], "risks": ["No fresh macro evidence in the lookback window."],
+                    "source_ids": [], "sources": [], "source_count": 0,
+                    "relevant_source_count": 0, "relevant_source_ids": [],
+                    "excluded_source_ids": [], "evidence_sufficient": False,
+                    "uncertainty": "No recent source items were available.",
+                }
+            else:
+                local_specs = [spec for spec in default_providers()
+                               if spec.name == "ollama"]
+                if not local_specs:
+                    raise MacroNewsError("Local Ollama provider is not configured")
+                result = analyze_macro_news(
+                    items, ModelRouter(providers=local_specs))
+        else:
+            # Preserve the existing TradingAgents path when explicitly selected.
+            from tradingagents.default_config import DEFAULT_CONFIG
+            from tradingagents.graph.trading_graph import TradingAgentsGraph
+            graph = TradingAgentsGraph(selected_analysts=("news",),
+                                        config=DEFAULT_CONFIG.copy())
+            state, rating = graph.propagate("XAUUSD", day)
+            result = {
+                "available": True, "provider": "tradingagents",
+                "rating": str(rating),
+                "decision": str(state.get("final_trade_decision", ""))[:2500],
+            }
+
+        result["generated_at"] = datetime.now(timezone.utc).isoformat()
+        result["day"] = day
         cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
         return result
     except Exception as exc:
         logging.exception("Macro/news analyst failed")
-        return {"available": False, "rating": "UNAVAILABLE", "error": type(exc).__name__}
+        return {"available": False, "rating": "UNAVAILABLE",
+                "provider": LLM_PROVIDER, "error": type(exc).__name__}
 
 
 def llm_clients():
-    """LLM tier clients: local Ollama router or the TradingAgents provider."""
-    if LLM_PROVIDER in {"ollama", "router"}:
+    """Build committee clients; 'ollama' is local-only, 'router' may fall back."""
+    if LLM_PROVIDER == "ollama":
+        from llm_router import ModelRouter, default_providers
+        # Strict local mode: never send committee prompts to a hosted endpoint.
+        providers = [spec for spec in default_providers()
+                     if spec.name == "ollama"]
+        if not providers:
+            raise RuntimeError("local Ollama provider is not configured")
+        router = ModelRouter(providers=providers)
+        return router.client("quick"), router.client("deep")
+    if LLM_PROVIDER == "router":
         from llm_router import ModelRouter
         router = ModelRouter()
         return router.client("quick"), router.client("deep")
@@ -136,7 +202,21 @@ def update_dashboard(**partial) -> None:
         "telegram": "configured" if TELEGRAM.configured else "not configured",
         "llm": LLM_PROVIDER,
         "last_error": DASHBOARD_STATE.get("last_error", "none"),
+        "probes": health.collect({
+            "risk_config": lambda: health.check_risk_config(CFG),
+            "database": lambda: health.check_database(STORE.path),
+            "decision_journal": lambda: health.check_decision_journal(JOURNAL),
+            "market_data": lambda: health.check_market_data(DATA),
+            "calendar": lambda: health.check_calendar(CALENDAR),
+        }),
     }
+    # Read-only per-analyst performance (§6): suppressed below the sample
+    # gate, so an empty fragment simply hides the section.
+    try:
+        DASHBOARD_STATE["agent_performance_html"] = AGENT_PERF.render_html()
+    except Exception as exc:                                   # noqa: BLE001 - guard
+        logging.warning("agent performance report failed: %s", exc)
+        DASHBOARD_STATE.pop("agent_performance_html", None)
     try:
         write_dashboard(DASHBOARD_PATH, DASHBOARD_STATE)
     except OSError as exc:
@@ -160,6 +240,27 @@ def _telegram_callback(action: str, approval_id: str, actor: str, approval_token
         TELEGRAM.send_text(f"تم تسجيل الموافقة، لكن فحص المخاطر منع التنفيذ:\n{exc}")
 
 
+def _learning_evidence(features: dict, as_of_ts: float) -> dict:
+    """Levels 2+3 (§8): calibration and analogue evidence for the committee.
+
+    Strictly read-only research input. Any failure degrades to an empty
+    dict — learning can never break the trading cycle — and the evidence
+    always carries its sample sizes and 'weigh, do not obey' framing.
+    """
+    try:
+        payload: dict = {}
+        calibration = CALIBRATION.evidence(as_of_ts)
+        if calibration.get("agents"):
+            payload["calibration"] = calibration
+        analogues = CASE_MEMORY.recall(features, as_of_ts)
+        if analogues is not None:
+            payload["similar_cases"] = analogues
+        return payload
+    except Exception as exc:                                   # noqa: BLE001 - guard
+        logging.warning("learning evidence unavailable: %s", exc)
+        return {}
+
+
 def _research_evidence(frames: dict, now: datetime) -> dict:
     """Feature + strategy evidence handed to the committee's quant school."""
     m15, h1, h4 = frames.get("M15"), frames.get("H1"), frames.get("H4")
@@ -168,7 +269,7 @@ def _research_evidence(frames: dict, now: datetime) -> dict:
         evidence["structure_h1"] = structure_state(h1)
     if m15 is not None:
         evidence["structure_m15"] = structure_state(m15)
-        evidence["sessions"] = session_stats(m15, CFG.server_utc_offset_hours)
+        evidence["sessions"] = session_stats(m15)   # canonical UTC (P0)
         evidence["fvg_m15"] = fvg_zones(m15)
         if h4 is not None:
             evidence["fib_m15"] = fib_features(m15, h4)
@@ -199,6 +300,20 @@ def _research_evidence(frames: dict, now: datetime) -> dict:
                 "execution_eligible": False,
                 "reason": "report_unavailable_or_invalid",
             }
+
+    # Silver Bullet MGD structured evidence (§12.I): analytical setup state
+    # the committee may weigh or reject; it can never authorize a trade.
+    try:
+        from strategies.silver_bullet_mgd.adapter import evaluate_frames
+        mgd = evaluate_frames(frames)
+        if mgd is not None:
+            evidence["silver_bullet_mgd"] = mgd
+    except Exception as exc:                                   # noqa: BLE001 - guard
+        logging.warning("silver bullet mgd evidence unavailable: %s", exc)
+
+    # Levels 2+3 learning evidence (§8): analyst calibration history and
+    # similar historical cases. Read-only, sample-gated, failure-tolerant.
+    evidence["learning"] = _learning_evidence(evidence, now.timestamp())
     return evidence
 
 
@@ -251,13 +366,45 @@ def meeting() -> bool:
         return True
 
     quick, deep = llm_clients()
-    result = run_committee(market, macro, quick, deep, research=research)
+    try:
+        result = run_committee(market, macro, quick, deep, research=research,
+                               executor=EXECUTOR, cache=ANALYSIS_CACHE,
+                               model_id=LLM_PROVIDER,
+                               architecture=CFG.committee_architecture)
+    except CommitteeError as exc:
+        message = f"NO TRADE: committee incomplete — {exc}"
+        logging.error(message)
+        STORE.append_event("committee_failure", {"reason": str(exc)[:500]})
+        update_dashboard(news_status="لجنة غير مكتملة — لا تداول",
+                         generated_at=now.isoformat(timespec="seconds"))
+        if TELEGRAM.configured:
+            TELEGRAM.send_text(message)
+        return True
     result["market_snapshot"] = market_snapshot
     message = committee_summary(result)
     verdict = result["verdict"]
     final_decision = FinalDecision.model_validate(result["final_decision"])
     STORE.append_event("committee_meeting", result)
     STORE.append_event("final_decision", final_decision.model_dump(mode="json"))
+    session_label = next((name for name in ("asia", "london", "newyork_am", "newyork_pm")
+                          if in_session(now, name)), "other")
+    decision_id = None
+    try:
+        decision_id = JOURNAL.record_cycle(
+            symbol=SYMBOL, session=session_label,
+            bar_ts=int(frames["H1"].time.iloc[-1]), data_quality="OK",
+            committee={"initial": result["initial"], "debate": result["debate"],
+                       "red_team": result["red_team"],
+                       "chair_verdict": result["chair_verdict"],
+                       "final_decision": result["final_decision"]},
+            model_provider=LLM_PROVIDER,
+            calendar_context=macro,
+        )
+        JOURNAL.attach_snapshot(decision_id, "market", market)
+        JOURNAL.attach_snapshot(decision_id, "features", research)
+        JOURNAL.attach_snapshot(decision_id, "macro", macro)
+    except JournalError as exc:
+        logging.error("Decision journal record failed: %s", exc)
 
     # Dashboard: agents, decision, structure and liquidity from the evidence.
     sessions = research.get("sessions") or {}
@@ -268,9 +415,8 @@ def meeting() -> bool:
     update_dashboard(
         generated_at=now.isoformat(timespec="seconds"),
         market={"symbol": SYMBOL,
-                "last_closed_bar": datetime.fromtimestamp(
-                    int(frames["H1"].time.iloc[-1]) - CFG.server_utc_offset_hours * 3600,
-                    tz=timezone.utc).isoformat(timespec="minutes"),
+                "last_closed_bar": canonical_bar_display(
+                    int(frames["H1"].time.iloc[-1])),
                 "atr_h1": market["H1"]["trend"]["atr14"]},
         structure={"trend": h1_structure.get("trend"),
                    "premium_discount": None,
@@ -303,6 +449,11 @@ def meeting() -> bool:
         if TELEGRAM.configured:
             TELEGRAM.send_text(message + f"\nNO TRADE — {reason}")
         logging.info("NO TRADE — %s", reason)
+        if decision_id:
+            try:
+                JOURNAL.finalize_cycle(decision_id, risk={}, signal={"decision": "WAIT", "reason": reason})
+            except JournalError as exc:
+                logging.error("Decision journal finalize failed: %s", exc)
         return True
 
     try:
@@ -328,6 +479,13 @@ def meeting() -> bool:
         STORE.append_event("final_decision", rejected_final.model_dump(mode="json"))
         logging.warning("Risk Manager veto: %s", exc)
         STORE.append_event("risk_veto", {"reason": str(exc), "verdict": verdict})
+        if decision_id:
+            try:
+                JOURNAL.finalize_cycle(
+                    decision_id, risk=risk_decision.model_dump(mode="json"),
+                    signal={"decision": "WAIT", "reason": f"Risk Manager veto: {exc}"})
+            except JournalError as exc:
+                logging.error("Decision journal finalize failed: %s", exc)
         if TELEGRAM.configured:
             TELEGRAM.send_text(message + f"\nNO TRADE — Risk Manager veto: {exc}")
         return True
@@ -349,6 +507,17 @@ def meeting() -> bool:
 
     signal_id = uuid.uuid4().hex[:16]
     plan["signal_id"] = signal_id
+    if decision_id:
+        try:
+            JOURNAL.finalize_cycle(
+                decision_id, risk=risk_decision.model_dump(mode="json"),
+                signal={"decision": final_decision.decision, "signal_id": signal_id,
+                        "volume": float(plan["volume"]),
+                        "entry_reference": float(plan["entry_reference"]),
+                        "stop_loss": float(plan["stop_loss"]),
+                        "take_profit": float(plan["take_profit"])})
+        except JournalError as exc:
+            logging.error("Decision journal finalize failed: %s", exc)
     text = (
         message + f"\n\nالخطة: {plan['direction']} {plan['volume']} lot"
         + f"\nمرجع الدخول: {plan['entry_reference']:.3f}"

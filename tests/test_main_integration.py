@@ -39,6 +39,35 @@ def test_llm_clients_router_option(monkeypatch, tmp_path):
     assert hasattr(deep, "with_structured_output")
 
 
+def test_ollama_mode_never_routes_to_compatible_host(monkeypatch):
+    import llm_router
+    from llm_router import ProviderSpec
+
+    local = ProviderSpec(
+        name="ollama", base_url="http://localhost:11434/v1",
+        quick_model="qwen-quick", deep_model="qwen-deep")
+    hosted = ProviderSpec(
+        name="openai_compatible", base_url="https://api.example.com/v1",
+        quick_model="hosted-quick", deep_model="hosted-deep",
+        api_key_env="OPENAI_COMPAT_API_KEY")
+    captured = {}
+
+    class CaptureRouter:
+        def __init__(self, providers=None):
+            captured["providers"] = providers
+
+        def client(self, tier):
+            return tier
+
+    monkeypatch.setattr(main, "LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(llm_router, "default_providers", lambda: [local, hosted])
+    monkeypatch.setattr(llm_router, "ModelRouter", CaptureRouter)
+
+    quick, deep = main.llm_clients()
+    assert (quick, deep) == ("quick", "deep")
+    assert [provider.name for provider in captured["providers"]] == ["ollama"]
+
+
 def test_research_evidence_includes_strategies_and_features():
     rows = [{"time": 1_800_000_000 + i * 900, "open": 2000.0, "high": 2001.0,
              "low": 1999.0, "close": 2000.5, "tick_volume": 100} for i in range(240)]
@@ -94,3 +123,44 @@ def test_meeting_blocks_when_calendar_fails_closed(monkeypatch, clean_calendar):
     monkeypatch.setattr(main, "CALENDAR", AlwaysBlocked())
     monkeypatch.setattr(main.STORE, "append_event", lambda *a, **k: None)
     assert main.meeting() is True
+
+
+def test_decision_journal_wired_to_store_database():
+    """Phase 2: the orchestrator's journal shares the Store database and
+    records retrievable, secret-free cycles."""
+    from decision_journal import DecisionJournal
+    assert isinstance(main.JOURNAL, DecisionJournal)
+    assert main.JOURNAL._path == main.STORE.path
+    decision_id = main.JOURNAL.record_cycle(
+        symbol=main.SYMBOL, session="newyork_am", bar_ts=1_781_200_000,
+        data_quality="OK", committee={"initial": {}, "debate": {},
+                                      "red_team": {"should_block": False},
+                                      "chair_verdict": {}, "final_decision": {}},
+        model_provider=main.LLM_PROVIDER)
+    record = main.JOURNAL.get_decision(decision_id)
+    assert record["symbol"] == "XAUUSD"
+    assert record["model_provider"] == main.LLM_PROVIDER
+    assert main.JOURNAL.finalize_cycle(
+        decision_id, risk={"approved": False, "reasons": ["test"]},
+        signal={"decision": "WAIT", "reason": "wiring test"})
+    final = main.JOURNAL.get_decision(decision_id)
+    assert final["risk"]["reasons"] == ["test"]
+    assert final["signal"]["decision"] == "WAIT"
+
+
+def test_update_dashboard_includes_evidence_based_health(monkeypatch, tmp_path):
+    """Phase 2: dashboard health carries probe states, not just labels."""
+    path = tmp_path / "dashboard.html"
+    monkeypatch.setattr(main, "DASHBOARD_PATH", path)
+    monkeypatch.setattr(main.DATA, "connected", False)
+    monkeypatch.setattr(main.TELEGRAM, "chat_id", "1")
+    monkeypatch.setattr(main.TELEGRAM, "token", "t")
+    main.update_dashboard(generated_at="2026-06-10T12:00:00+00:00")
+    html = path.read_text(encoding="utf-8")
+    assert "الحالة العامة" in html
+    # risk_config must probe HEALTHY with the fail-closed defaults intact.
+    state = main.DASHBOARD_STATE["health"]["probes"]
+    assert state["components"]["risk_config"]["state"] == "HEALTHY"
+    assert "SAFETY" not in state["components"]["risk_config"]["evidence"]
+    # a crashing component probe reports UNAVAILABLE instead of raising
+    assert "market_data" in state["components"]
