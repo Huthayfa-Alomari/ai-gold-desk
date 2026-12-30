@@ -3,7 +3,12 @@
 Explicitly distinguishes four clocks:
 - UTC: all persistence, contracts and inter-agent communication.
 - Broker server time: a FIXED configurable UTC offset (settings.server_utc_offset_hours).
-  MT5 bar timestamps are server wall-clock seconds; true UTC = bar_time - offset.
+  RAW MT5 timestamps (server wall-clock OR true UTC, broker-dependent) are
+  normalized to canonical UTC exactly once by broker_time.BrokerClock inside
+  MarketData.candles(); everything downstream sees canonical UTC. The helpers
+  below convert genuine UTC INSTANTS to/from the broker-local calendar (used
+  by the risk engine's broker-day limits) — they must never be applied to
+  already-normalized candle timestamps.
 - New York time: IANA tz database (zoneinfo/tzdata), DST-correct. Session logic
   MUST use this, never fixed UTC offsets.
 - Local Jordan time (Asia/Amman): operator-facing display only.

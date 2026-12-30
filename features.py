@@ -2,9 +2,15 @@
 
 Every function consumes ONLY closed candles supplied by the caller, stamps its
 output with the last closed bar time, and returns validity flags instead of
-fabricating values (spec section 5). Session-aware features convert MT5 server
-timestamps to UTC via the configurable server offset, then bucket by New York
-day so session highs/lows reset at the DST-correct NY midnight.
+fabricating values (spec section 5).
+
+CANONICAL UTC TIMESTAMP CONTRACT (P0): every candle timestamp that leaves
+MarketData.candles() is canonical UTC epoch seconds — raw broker stamps
+(UTC epoch OR server wall-clock) are normalized exactly once by
+broker_time.BrokerClock inside the market-data layer. Downstream code must
+NEVER subtract server_utc_offset_hours from these timestamps again. Session
+features bucket canonical UTC instants by the DST-correct New York day
+(ZoneInfo "America/New_York"), so session highs/lows reset at NY midnight.
 """
 from __future__ import annotations
 
@@ -25,9 +31,26 @@ def _closed(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def bar_utc_time(ts: int, server_utc_offset_hours: float) -> datetime:
-    """MT5 bar timestamps are server wall-clock seconds; convert to real UTC."""
-    return datetime.fromtimestamp(int(ts) - float(server_utc_offset_hours) * 3600, tz=UTC)
+def bar_utc_time(ts: int) -> datetime:
+    """Interpret a candle timestamp as the canonical UTC epoch it already is.
+
+    Pre-P0 this helper subtracted the broker offset (the old raw-wall-clock
+    contract). Candle timestamps are normalized to UTC inside
+    MarketData.candles(); subtracting an offset here would shift every
+    session boundary by 2-3 hours on wall-clock brokers. There is
+    deliberately NO offset parameter so the defect cannot be reintroduced.
+    """
+    return datetime.fromtimestamp(int(ts), tz=UTC)
+
+
+def canonical_bar_display(ts: int) -> str:
+    """Explicit-UTC ISO display string for a canonical UTC candle timestamp.
+
+    Operator-facing display helper (dashboard). For Jordanian local display
+    use timezones.amman_time(bar_utc_time(ts)) instead — never a fixed
+    offset, and never the broker offset.
+    """
+    return datetime.fromtimestamp(int(ts), tz=UTC).isoformat(timespec="minutes")
 
 
 def swing_points(df: pd.DataFrame, wing: int = WING) -> list[dict]:
@@ -202,8 +225,12 @@ def premium_discount(df: pd.DataFrame) -> dict:
             "zone": "premium" if position > 0.5 else "discount" if position < 0.5 else "equilibrium"}
 
 
-def session_stats(df: pd.DataFrame, server_utc_offset_hours: float) -> dict:
+def session_stats(df: pd.DataFrame) -> dict:
     """Day/week/session extremes keyed to DST-correct New York calendar days.
+
+    Input contract (P0): `df.time` holds canonical UTC epoch seconds as
+    returned by MarketData.candles(). No broker offset is accepted or
+    applied — normalization happened exactly once, upstream.
 
     Conventions: PDH/PDL = prior NY day extremes; PWH/PWL = prior NY week;
     Asia range = the most recent 19:00->00:00 NY window (anchored the previous
@@ -215,7 +242,7 @@ def session_stats(df: pd.DataFrame, server_utc_offset_hours: float) -> dict:
     from timezones import ny_time, session_bounds_utc
 
     _closed(df)
-    utc_index = [bar_utc_time(int(ts), server_utc_offset_hours) for ts in df.time.to_numpy()]
+    utc_index = [bar_utc_time(int(ts)) for ts in df.time.to_numpy()]
     frame = df.copy()
     frame["utc"] = utc_index
     frame["ny_day"] = [ny_time(value).strftime("%Y-%m-%d") for value in frame["utc"]]

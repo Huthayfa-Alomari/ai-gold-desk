@@ -52,6 +52,10 @@ class StrategySignal:
 @dataclass(frozen=True)
 class StrategyContext:
     now: datetime
+    # Legacy field kept for constructor compatibility. Candle timestamps are
+    # canonical UTC (P0 contract): strategies must NEVER use this value to
+    # shift candle timestamps — it exists only if a future display need
+    # genuinely requires the broker's calendar offset.
     server_utc_offset_hours: float = 2.0
     trades_today: int = 0
 

@@ -21,6 +21,11 @@ holidays in BROKER SERVER dates. An unknown gap raises DataError and blocks
 analysis until the operator classifies it.
 
 All failures raise DataError so callers fail closed.
+
+OUTPUT CONTRACT (P0): every DataFrame returned by candles() carries
+canonical UTC epoch seconds in its `time` column, regardless of the broker's
+raw stamp convention (utc_epoch or server_wall_clock, see broker_time).
+Downstream consumers must never subtract the server offset again.
 """
 from __future__ import annotations
 
