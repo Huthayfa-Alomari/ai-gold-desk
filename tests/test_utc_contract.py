@@ -41,12 +41,15 @@ BASE = Path(__file__).resolve().parent.parent
 # segment's first/last bar — a 2-hour shift changes every assertion.
 START = int(datetime(2026, 6, 9, 4, 0, tzinfo=UTC).timestamp())
 BARS = 248
+# Jan 7, 2026 00:00 New York = 05:00 UTC (EST, broker UTC+2 winter).
+WINTER_START = int(datetime(2026, 1, 7, 5, 0, tzinfo=UTC).timestamp())
 
 
-def canonical_frame() -> pd.DataFrame:
+def canonical_frame(start_ts: int = START) -> pd.DataFrame:
+    """Build canonical UTC bars from a deterministic UTC start instant."""
     rows = []
     for i in range(BARS):
-        t = START + i * 900
+        t = int(start_ts) + i * 900
         c = 2000.0 + i * 0.25
         rows.append({"time": t, "open": c - 0.4, "high": c + 0.4,
                      "low": c - 0.5, "close": c, "tick_volume": 100})
@@ -83,8 +86,8 @@ def pipeline_sessions(canonical: pd.DataFrame, *, offset: int, dst: bool,
     cfg.server_observes_dst = dst
     now = int(canonical.time.iloc[-1]) + 900          # just after last close
     data = MarketData(cfg)
-    # Freeze the engine's wall clock: fixed June-2026 stamps vs the real
-    # system clock would otherwise read as absurdly stale.
+    # Freeze the engine's wall clock: deterministic historical fixture
+    # timestamps would otherwise read as absurdly stale.
     monkeypatch.setattr(engine, "time", SimpleNamespace(time=lambda: float(now)))
     monkeypatch.setattr(engine, "mt5", FakeMT5(
         wall_rates(canonical, offset), tick_stamp=now + offset - 2))
@@ -132,16 +135,21 @@ def test_session_stats_on_canonical_utc_two_ny_days():
 # ── Tests C/D/E: raw broker conventions through the REAL pipeline ────
 
 def test_utc_plus2_winter_broker_normalizes_once(monkeypatch):
-    canonical = canonical_frame()
+    # January is genuinely outside the EU DST window: broker UTC+2, not +3.
+    canonical = canonical_frame(start_ts=WINTER_START)
     normalized, stats = pipeline_sessions(canonical, offset=2 * 3600,
                                           dst=False, monkeypatch=monkeypatch)
     # Normalized exactly once: stamps equal the canonical series.
     assert list(normalized.time.astype(int)) == list(canonical.time)
-    # Downstream session maths matches the direct-canonical result (Test B).
+    # Downstream session maths matches the direct-canonical result.
     assert stats == session_stats(canonical)
-    # The +2h offset is NOT subtracted again anywhere downstream.
-    assert stats["ny_day"] == "2026-06-11"
+    # Verify New York's winter (EST / UTC-5) session boundaries:
+    # Jan 9 NY midnight = 05:00 UTC; London 02:00-05:00 NY = 07:00-10:00 UTC.
+    assert stats["ny_day"] == "2026-01-09"
+    assert stats["prior_day"]["high"] == canonical.high.iloc[96:192].max()
     assert stats["asia_session"]["bars"] == 20
+    assert stats["london_session"]["bars"] == 12
+    assert stats["newyork_session"]["bars"] == BARS - 220
 
 
 def test_utc_plus3_summer_broker_with_eu_dst_normalizes_once(monkeypatch):
