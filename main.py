@@ -36,6 +36,8 @@ from gamma_integration import GammaReportError, load_gamma_report
 from market_data_engine import DataError, MarketData, TIMEFRAMES, mt5, validate_mtf_sync
 from messages import daily_summary, expiry_notice, health_alert
 from news import CalendarError, build_calendar
+from llm_router import ModelRouter, default_providers
+from macro_news import MacroNewsError, analyze_macro_news, fetch_macro_news
 from scanner import build_market_snapshot, facts
 from execution import ExecutionGateway, RiskManager, RiskRejected
 from settings import load
@@ -83,31 +85,78 @@ def near_news(now: datetime):
 
 
 def macro_view(day: str) -> dict:
-    cache = Path(f"macro_{day}.json")
-    if cache.exists():
-        try:
-            cached = json.loads(cache.read_text(encoding="utf-8"))
-            if cached.get("available"):
-                return cached
-        except (OSError, json.JSONDecodeError):
-            cache.unlink(missing_ok=True)
+    """Source-backed macro context; Ollama summarizes official RSS evidence locally."""
+    cache = Path(f"macro_{day}_{LLM_PROVIDER}_v4.json")
     try:
-        from tradingagents.default_config import DEFAULT_CONFIG
-        from tradingagents.graph.trading_graph import TradingAgentsGraph
-        graph = TradingAgentsGraph(selected_analysts=("news",), config=DEFAULT_CONFIG.copy())
-        state, rating = graph.propagate("XAUUSD", day)
-        result = {"available": True, "rating": str(rating),
-                  "decision": str(state.get("final_trade_decision", ""))[:2500]}
+        if cache.exists():
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            generated = datetime.fromisoformat(cached.get("generated_at", ""))
+            age = (datetime.now(timezone.utc) - generated).total_seconds()
+            if cached.get("available") and 0 <= age <= 900:
+                return cached
+    except (OSError, ValueError, TypeError):
+        pass
+
+    try:
+        if LLM_PROVIDER in {"ollama", "router"}:
+            items = fetch_macro_news()
+            if not items:
+                # Sources responded, but there is no fresh evidence to support
+                # a macro direction. The rest of the committee may still assess
+                # technical evidence; the macro specialist must abstain.
+                result = {
+                    "available": True, "provider": "official_rss",
+                    "rating": "INSUFFICIENT_DATA",
+                    "decision": "No fresh official macro evidence is available; no macro direction can be established.",
+                    "confidence": 0, "confidence_method": "not_assessed_insufficient_evidence",
+                    "drivers": [], "risks": ["No fresh macro evidence in the lookback window."],
+                    "source_ids": [], "sources": [], "source_count": 0,
+                    "relevant_source_count": 0, "relevant_source_ids": [],
+                    "excluded_source_ids": [], "evidence_sufficient": False,
+                    "uncertainty": "No recent source items were available.",
+                }
+            else:
+                local_specs = [spec for spec in default_providers()
+                               if spec.name == "ollama"]
+                if not local_specs:
+                    raise MacroNewsError("Local Ollama provider is not configured")
+                result = analyze_macro_news(
+                    items, ModelRouter(providers=local_specs))
+        else:
+            # Preserve the existing TradingAgents path when explicitly selected.
+            from tradingagents.default_config import DEFAULT_CONFIG
+            from tradingagents.graph.trading_graph import TradingAgentsGraph
+            graph = TradingAgentsGraph(selected_analysts=("news",),
+                                        config=DEFAULT_CONFIG.copy())
+            state, rating = graph.propagate("XAUUSD", day)
+            result = {
+                "available": True, "provider": "tradingagents",
+                "rating": str(rating),
+                "decision": str(state.get("final_trade_decision", ""))[:2500],
+            }
+
+        result["generated_at"] = datetime.now(timezone.utc).isoformat()
+        result["day"] = day
         cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
         return result
     except Exception as exc:
         logging.exception("Macro/news analyst failed")
-        return {"available": False, "rating": "UNAVAILABLE", "error": type(exc).__name__}
+        return {"available": False, "rating": "UNAVAILABLE",
+                "provider": LLM_PROVIDER, "error": type(exc).__name__}
 
 
 def llm_clients():
-    """LLM tier clients: local Ollama router or the TradingAgents provider."""
-    if LLM_PROVIDER in {"ollama", "router"}:
+    """Build committee clients; 'ollama' is local-only, 'router' may fall back."""
+    if LLM_PROVIDER == "ollama":
+        from llm_router import ModelRouter, default_providers
+        # Strict local mode: never send committee prompts to a hosted endpoint.
+        providers = [spec for spec in default_providers()
+                     if spec.name == "ollama"]
+        if not providers:
+            raise RuntimeError("local Ollama provider is not configured")
+        router = ModelRouter(providers=providers)
+        return router.client("quick"), router.client("deep")
+    if LLM_PROVIDER == "router":
         from llm_router import ModelRouter
         router = ModelRouter()
         return router.client("quick"), router.client("deep")

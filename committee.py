@@ -185,7 +185,7 @@ SCHOOLS = {
     "trend": "You are the trend specialist. Assess W1/D1/H4/H1 alignment, EMA structure, volatility and breakouts.",
     "price_action": "You are the price-action specialist. Assess closed-candle structure, rejection, engulfing and wick/body proportions.",
     "mean_reversion": "You are the mean-reversion specialist. Assess statistical stretch, Bollinger location and volatility/trend regime.",
-    "macro": "You are the macro analyst. Assess USD, yields, real rates, central-bank stance and macro regimes from supplied evidence only.",
+    "macro": "You are the macro analyst. Assess USD, yields, real rates, central-bank stance and macro regimes from supplied evidence only. If macro.evidence_sufficient is false or macro.rating is INSUFFICIENT_DATA, abstain with NONE and 0% confidence; do not infer a gold direction from GDP growth, nominal income, or consumption spending alone.",
     "news": "You are the news analyst. Assess the supplied high-impact calendar and event evidence. Never invent headlines; without news say NONE.",
     "quant": "You are the quantitative researcher. Assess statistical edge, sample sizes, expectancy, drawdown and backtest validity from supplied research evidence. Distrust small samples and in-sample-only results.",
 }
@@ -225,7 +225,7 @@ def _conditional_relevant(role: str, macro: dict, research: dict | None) -> bool
     """A conditional specialist runs only when its evidence domain exists."""
     research = research or {}
     if role == "macro":
-        return bool(macro.get("available"))
+        return bool(macro.get("available") and macro.get("evidence_sufficient", True))
     if role == "news":
         return bool(research.get("news") or research.get("calendar"))
     if role == "smc_ict":
@@ -237,18 +237,25 @@ def _conditional_relevant(role: str, macro: dict, research: dict | None) -> bool
 
 def select_schools(architecture: str, macro: dict,
                    research: dict | None = None) -> dict[str, str]:
-    """School set for one committee run under the requested architecture."""
+    """Select specialists; omit macro from every architecture when evidence is insufficient."""
     if architecture == "A":
-        return dict(SCHOOLS)
-    if architecture == "B":
-        return dict(CONSOLIDATED_SCHOOLS)
-    if architecture == "C":
+        schools = dict(SCHOOLS)
+    elif architecture == "B":
+        schools = dict(CONSOLIDATED_SCHOOLS)
+    elif architecture == "C":
         schools = dict(HYBRID_CORE)
         for role, mandate in HYBRID_CONDITIONAL.items():
             if _conditional_relevant(role, macro, research):
                 schools[role] = mandate
-        return schools
-    raise ValueError(f"unknown committee architecture: {architecture!r}")
+    else:
+        raise ValueError(f"unknown committee architecture: {architecture!r}")
+
+    # This is a deterministic gate, not an instruction delegated to the LLM.
+    # Legacy macro payloads without the field retain prior behavior; explicit
+    # insufficiency removes the specialist from round 1 and debate in A/B/C.
+    if not _conditional_relevant("macro", macro, research):
+        schools.pop("macro", None)
+    return schools
 
 
 

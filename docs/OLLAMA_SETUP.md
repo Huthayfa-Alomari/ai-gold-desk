@@ -29,12 +29,15 @@ the best results.
 
     curl http://localhost:11434/v1/models
 
-The router health-checks this endpoint, retries transient failures with
-backoff, and falls back to any `OPENAI_COMPAT_*` provider you also configure.
+The `ollama` mode uses this local endpoint only. It retries transient failures
+but never sends committee prompts to a hosted fallback; if Ollama is unavailable,
+the cycle fails closed. The optional `OPENAI_COMPAT_*` settings are used only
+when you explicitly select `LLM_PROVIDER=router`.
 
 ## Notes
 
 - Committee meetings make ~18 quick calls + 2 deep calls; local models take
   minutes per meeting on small GPUs/CPUs. Patience or a smaller quick model
   is advised.
-- If Ollama is not running, meetings fail closed: no trade is issued.
+- In `ollama` mode, if Ollama is not running, meetings fail closed: no signal is issued.
+- Do not set `LLM_PROVIDER=router` unless you explicitly want the configured compatible endpoint as a fallback.

@@ -39,6 +39,35 @@ def test_llm_clients_router_option(monkeypatch, tmp_path):
     assert hasattr(deep, "with_structured_output")
 
 
+def test_ollama_mode_never_routes_to_compatible_host(monkeypatch):
+    import llm_router
+    from llm_router import ProviderSpec
+
+    local = ProviderSpec(
+        name="ollama", base_url="http://localhost:11434/v1",
+        quick_model="qwen-quick", deep_model="qwen-deep")
+    hosted = ProviderSpec(
+        name="openai_compatible", base_url="https://api.example.com/v1",
+        quick_model="hosted-quick", deep_model="hosted-deep",
+        api_key_env="OPENAI_COMPAT_API_KEY")
+    captured = {}
+
+    class CaptureRouter:
+        def __init__(self, providers=None):
+            captured["providers"] = providers
+
+        def client(self, tier):
+            return tier
+
+    monkeypatch.setattr(main, "LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(llm_router, "default_providers", lambda: [local, hosted])
+    monkeypatch.setattr(llm_router, "ModelRouter", CaptureRouter)
+
+    quick, deep = main.llm_clients()
+    assert (quick, deep) == ("quick", "deep")
+    assert [provider.name for provider in captured["providers"]] == ["ollama"]
+
+
 def test_research_evidence_includes_strategies_and_features():
     rows = [{"time": 1_800_000_000 + i * 900, "open": 2000.0, "high": 2001.0,
              "low": 1999.0, "close": 2000.5, "tick_volume": 100} for i in range(240)]
