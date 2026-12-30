@@ -54,7 +54,7 @@ class SilverBulletStrategy:
             return None
         buy = bias == "BUY"
 
-        day = session_stats(m1, ctx.server_utc_offset_hours)
+        day = session_stats(m1)   # canonical UTC stamps (P0): no offset
         current = day.get("current_day") or {}
         hod, lod = current.get("high"), current.get("low")
         prior = day.get("prior_day") or {}

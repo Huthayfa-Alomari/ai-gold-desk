@@ -31,7 +31,8 @@ from agent_performance import AgentPerformance
 from contracts import FinalDecision, RiskDecision, validate_proposal_plan_binding
 from dashboard import write_dashboard
 import health
-from features import fvg_zones, fib_features, session_stats, structure_state
+from features import (canonical_bar_display, fvg_zones, fib_features,
+                      session_stats, structure_state)
 from gamma_integration import GammaReportError, load_gamma_report
 from market_data_engine import DataError, MarketData, TIMEFRAMES, mt5, validate_mtf_sync
 from messages import daily_summary, expiry_notice, health_alert
@@ -219,7 +220,7 @@ def _research_evidence(frames: dict, now: datetime) -> dict:
         evidence["structure_h1"] = structure_state(h1)
     if m15 is not None:
         evidence["structure_m15"] = structure_state(m15)
-        evidence["sessions"] = session_stats(m15, CFG.server_utc_offset_hours)
+        evidence["sessions"] = session_stats(m15)   # canonical UTC (P0)
         evidence["fvg_m15"] = fvg_zones(m15)
         if h4 is not None:
             evidence["fib_m15"] = fib_features(m15, h4)
@@ -365,9 +366,8 @@ def meeting() -> bool:
     update_dashboard(
         generated_at=now.isoformat(timespec="seconds"),
         market={"symbol": SYMBOL,
-                "last_closed_bar": datetime.fromtimestamp(
-                    int(frames["H1"].time.iloc[-1]) - CFG.server_utc_offset_hours * 3600,
-                    tz=timezone.utc).isoformat(timespec="minutes"),
+                "last_closed_bar": canonical_bar_display(
+                    int(frames["H1"].time.iloc[-1])),
                 "atr_h1": market["H1"]["trend"]["atr14"]},
         structure={"trend": h1_structure.get("trend"),
                    "premium_discount": None,
