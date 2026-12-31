@@ -14,6 +14,15 @@ can soften it. The supervisor may ONLY reduce confidence, never inflate
 it. High-severity critic objections cannot be outvoted — the only path
 past them is the objection being addressed (which, in this engine, means
 the decision does not go out this cycle).
+
+WHAT THIS IS (PR #8 §9, stated plainly): a DETERMINISTIC CODE-RULE layer,
+not an AI model and not an LLM. Every verdict is the output of a fixed,
+ordered rule cascade over the structured summary and critic report —
+reproducible, auditable in source, identical on every run. The committee's
+LLM analysts produce the analysis; these rule layers decide what may
+leave the engine, so no model can talk its way past them. The optional
+advisory LLM reviewer (advisory_reviewer) annotates AFTER the verdict and
+cannot change it in any way.
 """
 from __future__ import annotations
 
@@ -43,6 +52,7 @@ class SupervisionVerdict:
     confidence_cap: int | None = None      # only ever downward
     addressed: tuple[str, ...] = ()        # objection codes handled by rule
     unaddressed: tuple[str, ...] = ()      # objection codes that forced a block
+
     @property
     def blocks_signal(self) -> bool:
         return self.verdict in {"REJECT", "FORCE_WAIT"}
@@ -87,7 +97,7 @@ class ResearchSupervisor:
                 "REJECT", ("no populated evidence domain was available to "
                            "the committee",))
 
-        # 2. FORCE_WAIT: high-severity objections stand. They cannot be
+        # 3. FORCE_WAIT: high-severity objections stand. They cannot be
         #    outvoted — the mandate says so.
         high = critic.high_severity
         if high:
@@ -96,7 +106,7 @@ class ResearchSupervisor:
                 tuple(f"{o.code}: {o.detail}" for o in high),
                 unaddressed=tuple(o.code for o in high))
 
-        # 3. FORCE_WAIT: high-band uncertainty.
+        # 4. FORCE_WAIT: high-band uncertainty.
         if summary.uncertainty["score"] >= UNCERTAINTY_WAIT_THRESHOLD:
             return SupervisionVerdict(
                 "FORCE_WAIT",
@@ -105,7 +115,7 @@ class ResearchSupervisor:
                  + "; ".join(d["code"] for d in summary.uncertainty["drivers"])
                  or "contested analysis",))
 
-        # 4. FORCE_WAIT: calibrated history says the probability is below
+        # 5. FORCE_WAIT: calibrated history says the probability is below
         #    the floor — the evidence does not support the call.
         if calibration.reliable and calibration.calibrated_probability is not None \
                 and calibration.calibrated_probability < CALIBRATED_FLOOR:
@@ -116,7 +126,7 @@ class ResearchSupervisor:
                  f"{CALIBRATED_FLOOR:.0%} floor "
                  f"(basis: {calibration.basis})",))
 
-        # 5. DOWNGRADE: medium objections, moderate uncertainty, or an
+        # 6. DOWNGRADE: medium objections, moderate uncertainty, or an
         #    uncalibrated high confidence — proceed, but honestly weaker.
         medium = tuple(o for o in critic.objections if o.severity != HIGH)
         downgrade_reasons: list[str] = []
@@ -132,12 +142,20 @@ class ResearchSupervisor:
                 "historical basis")
 
         similar = summary.historical_comparison or {}
-        if similar and (similar.get("count") or 0) >= SIMILAR_MIN_SAMPLE:
-            win_rate = similar.get("win_rate")
-            if win_rate is not None and win_rate < SIMILAR_MIN_WIN_RATE:
+        if similar:
+            # Unified similar-cases contract (PR #8 §5): win_rate is a
+            # FRACTION over DECISIVE (TP1/SL) outcomes only, so the sample
+            # gate applies to decisive_cases — non-decisive neighbours
+            # (AMBIGUOUS/EXPIRED/LIMIT_NOT_FILLED) never inflate it.
+            decisive = similar.get("decisive_cases") or 0
+            win_rate = similar.get("win_rate")   # fraction 0..1 or None
+            unit = similar.get("win_rate_unit")
+            if unit == "fraction_0_to_1" and win_rate is not None \
+                    and decisive >= SIMILAR_MIN_SAMPLE \
+                    and win_rate < SIMILAR_MIN_WIN_RATE:
                 downgrade_reasons.append(
                     f"similar historical cases won only {win_rate:.0%} "
-                    f"of {similar.get('count')} times")
+                    f"of {decisive} decisive cases")
 
         if downgrade_reasons:
             cap = DOWNGRADE_CAP
@@ -150,7 +168,7 @@ class ResearchSupervisor:
                 confidence_cap=cap,
                 addressed=tuple(o.code for o in medium))
 
-        # 6. APPROVE.
+        # 7. APPROVE.
         return SupervisionVerdict("APPROVE", (
             "evidence ledgers populated, no standing objections, uncertainty "
             f"{summary.uncertainty['score']} in the low band",

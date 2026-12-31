@@ -123,14 +123,45 @@ def test_calibration_ignores_undecided_outcomes(journal):
 # ── Level 3: similar-case memory ───────────────────────────────────────
 
 def test_memory_returns_nearest_cases_with_outcomes(journal):
-    memory = SimilarCaseMemory(journal, k=3, min_cases=3)
+    memory = SimilarCaseMemory(journal, k=3, min_cases=3, min_decisive=2)
     features_a = {"atr": 10.0, "rsi": 55.0}
     for i, outcome in enumerate(["TP1", "TP1", "SL", "TP1"]):
         record_case(journal, created_at=1000 + i, outcome=outcome, features=features_a)
     result = memory.recall({"atr": 10.0, "rsi": 55.0}, as_of=999_999)
-    assert result["n_comparable"] == 4 and result["k"] == 3
-    assert result["tp1"] + result["sl"] == 3
-    assert result["tp1_rate"] == round(result["tp1"] / 3 * 100, 1)
+    # Unified contract (PR #8 §5).
+    assert result["comparable_cases"] == 4 and result["neighbors_used"] == 3
+    assert result["tp1_count"] + result["sl_count"] == 3
+    assert result["decisive_cases"] == 3
+    assert result["win_rate"] == round(result["tp1_count"] / 3, 3)
+    assert result["win_rate_unit"] == "fraction_0_to_1"
+    assert result["sample_sufficient"] is True
+
+
+def test_memory_win_rate_excludes_non_decisive_neighbours(journal):
+    """AMBIGUOUS/EXPIRED/LIMIT_NOT_FILLED neighbours are comparable but never
+    enter the win_rate denominator (PR #8 §5)."""
+    memory = SimilarCaseMemory(journal, k=5, min_cases=5, min_decisive=2)
+    features_a = {"atr": 10.0, "rsi": 55.0}
+    outcomes = ["TP1", "SL", "AMBIGUOUS", "EXPIRED", "LIMIT_NOT_FILLED"]
+    for i, outcome in enumerate(outcomes):
+        record_case(journal, created_at=1000 + i, outcome=outcome, features=features_a)
+    result = memory.recall(features_a, as_of=999_999)
+    assert result["neighbors_used"] == 5
+    assert result["tp1_count"] == 1 and result["sl_count"] == 1
+    assert result["decisive_cases"] == 2          # only the TP1/SL neighbours
+    assert result["win_rate"] == 0.5              # 1/2, not 1/5
+    assert result["sample_sufficient"] is True
+
+
+def test_memory_win_rate_none_without_decisive_neighbours(journal):
+    memory = SimilarCaseMemory(journal, k=5, min_cases=3, min_decisive=2)
+    features_a = {"atr": 10.0, "rsi": 55.0}
+    for i, outcome in enumerate(["AMBIGUOUS", "EXPIRED", "LIMIT_NOT_FILLED"]):
+        record_case(journal, created_at=1000 + i, outcome=outcome, features=features_a)
+    result = memory.recall(features_a, as_of=999_999)
+    assert result["decisive_cases"] == 0
+    assert result["win_rate"] is None             # undefined, never fabricated
+    assert result["sample_sufficient"] is False
 
 
 def test_memory_temporal_leakage_protection(journal):
@@ -144,7 +175,7 @@ def test_memory_temporal_leakage_protection(journal):
         record_case(journal, created_at=100 + i, outcome="SL",
                     features=features)                             # past cases
     result = memory.recall(features, as_of=1000)
-    assert result is not None and result["sl"] == 3 and result["tp1"] == 0
+    assert result is not None and result["sl_count"] == 3 and result["tp1_count"] == 0
 
 
 def test_memory_requires_schema_compatibility(journal):
