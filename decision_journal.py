@@ -79,7 +79,7 @@ class DecisionJournal:
         self._shared = None if isinstance(db, str) else db
         self._ensure_schema()
 
-    # ── schema ────────────────────────────────────────────────────────
+    # ── schema ────────────────────────────────────────────────
     def _connect(self):
         if self._shared is not None:
             return _SharedConnection(self._shared)
@@ -123,7 +123,7 @@ class DecisionJournal:
                 # the stamp rolls back with any failed DDL (atomic, idempotent).
                 db.execute(f"PRAGMA user_version={DECISIONS_SCHEMA_VERSION}")
 
-    # ── writes ────────────────────────────────────────────────────────
+    # ── writes ────────────────────────────────────────────────
     def record_cycle(self, *, symbol: str, session: str, bar_ts: int,
                      data_quality: str, committee: dict[str, Any],
                      risk: dict[str, Any] | None = None,
@@ -225,7 +225,7 @@ class DecisionJournal:
                            (value, decision_id))
         return changed
 
-    # ── reads ─────────────────────────────────────────────────────────
+    # ── reads ─────────────────────────────────────────────────
     @staticmethod
     def _row_to_decision(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
@@ -262,6 +262,32 @@ class DecisionJournal:
                     "model_provider, latency_ms, outcome_json IS NOT NULL AS has_outcome "
                     "FROM decisions ORDER BY created_at DESC LIMIT ?",
                     (limit,)).fetchall()
+            return [dict(row) for row in rows]
+
+    def ungraded_decisions(self, *, limit: int = 500, offset: int = 0,
+                           symbol: str | None = None) -> list[dict]:
+        """Decisions still awaiting an outcome, newest first, paged.
+
+        A dedicated SQL filter on outcome_json IS NULL: pending signals can
+        never fall out of tracking just because the graded history grew
+        past list_decisions' default window. ``has_outcome`` is always 0
+        here (kept for shape compatibility with list_decisions rows).
+        """
+        with self._connect() as db:
+            if symbol:
+                rows = db.execute(
+                    "SELECT decision_id, created_at, symbol, session, bar_ts, data_quality, "
+                    "model_provider, latency_ms, 0 AS has_outcome "
+                    "FROM decisions WHERE symbol=? AND outcome_json IS NULL "
+                    "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (symbol, int(limit), int(offset))).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT decision_id, created_at, symbol, session, bar_ts, data_quality, "
+                    "model_provider, latency_ms, 0 AS has_outcome "
+                    "FROM decisions WHERE outcome_json IS NULL "
+                    "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (int(limit), int(offset))).fetchall()
             return [dict(row) for row in rows]
 
 
