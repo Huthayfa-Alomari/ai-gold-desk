@@ -34,7 +34,7 @@ _SECRET_KEY_PATTERN = re.compile(
     r"(token|secret|password|api_?key|authorization|credential|chat_?id|"
     r"bot_?token|login|account_?number|cookie|session_?id)", re.IGNORECASE)
 
-SNAPSHOT_KINDS = ("market", "features", "macro", "research", "gex")
+SNAPSHOT_KINDS = ("market", "features", "macro", "research", "gex", "reasoning")
 
 
 class JournalError(RuntimeError):
