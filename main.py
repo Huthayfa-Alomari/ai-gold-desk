@@ -23,6 +23,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from adversarial_critic import AdversarialCritic
+from calibration_metrics import decision_calibration
 from committee import (AnalysisCache, CommitteeError, CommitteeExecutor,
                        CommitteeExecutorConfig, run_committee)
 from decision_journal import DecisionJournal, JournalError
@@ -39,8 +41,18 @@ from messages import daily_summary, expiry_notice, health_alert
 from news import CalendarError, build_calendar
 from llm_router import ModelRouter, default_providers
 from macro_news import MacroNewsError, analyze_macro_news, fetch_macro_news
+from market_regime import RegimeDetector, regime_evidence
+from method_governance import (current_method_signature,
+                               method_fingerprint)
+from mtf_context import build_mtf_context
+from outcome_tracker import OutcomeTracker, outcome_summary
+from research_supervisor import (CalibrationState, ResearchSupervisor,
+                                 SupervisionVerdict)
 from scanner import build_market_snapshot, facts
+from structured_reasoning import build_reasoning_summary
 from execution import ExecutionGateway, RiskManager, RiskRejected
+from knowledge_store import KnowledgeStore, keyword_search
+from rag import RAGIndex, RAGUnavailable
 from settings import load
 from store import Store
 from strategies import build_default_strategies
@@ -55,6 +67,12 @@ SYMBOL = CFG.symbol
 DATA = MarketData(CFG)
 STORE = Store()
 JOURNAL = DecisionJournal()
+OUTCOME_TRACKER = OutcomeTracker(JOURNAL)
+REGIME_DETECTORS: dict[str, RegimeDetector] = {}   # per-TF, live transitions
+KNOWLEDGE = KnowledgeStore()
+_RAG_INDEX: RAGIndex | None = None                 # lazy: needs local Ollama
+ADVERSARIAL_CRITIC = AdversarialCritic()
+RESEARCH_SUPERVISOR = ResearchSupervisor()
 EXECUTOR = CommitteeExecutor(CommitteeExecutorConfig(
     max_workers=CFG.committee_max_workers,
     per_call_timeout_seconds=CFG.committee_call_timeout_seconds,
@@ -70,6 +88,9 @@ CALENDAR = (build_calendar("json", path=CFG.calendar_json_path)
             if CFG.calendar_provider == "json"
             else build_calendar(CFG.calendar_provider))
 STRATEGIES = build_default_strategies()
+# §20.F: the thinking apparatus behind every journaled decision.
+METHOD_SIGNATURE = current_method_signature(CFG, STRATEGIES)
+METHOD_FINGERPRINT = method_fingerprint(METHOD_SIGNATURE)
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "tradingagents").lower()
 DASHBOARD_PATH = Path(os.getenv("DASHBOARD_PATH", "dashboard.html"))
 DASHBOARD_STATE: dict = {}
@@ -83,6 +104,22 @@ def near_news(now: datetime):
         return CALENDAR.risk_window(now, CFG.blackout_minutes)
     except CalendarError as exc:
         return str(exc)
+
+
+def news_just_released(now: datetime, minutes: int = 120) -> bool:
+    """A high-impact event was RELEASED within the last `minutes`.
+
+    Best-effort regime CONTEXT (labels the market news_driven when
+    displacement confirms it); never a gate, and calendar failures simply
+    return False.
+    """
+    try:
+        events = CALENDAR.load(now)
+    except CalendarError:
+        return False
+    return any(
+        0 <= (now - event.time_utc).total_seconds() <= minutes * 60
+        for event in events if event.impact == "high")
 
 
 def macro_view(day: str) -> dict:
@@ -101,6 +138,16 @@ def macro_view(day: str) -> dict:
     try:
         if LLM_PROVIDER in {"ollama", "router"}:
             items = fetch_macro_news()
+            # §6: the SAME fetched items enter the provenance-carrying
+            # knowledge store (idempotent, best-effort — store problems
+            # must never block the macro view).
+            try:
+                ingested = KNOWLEDGE.ingest_items(items)
+                if ingested["ingested"]:
+                    logging.info("knowledge store: +%d records (%s)",
+                                 ingested["ingested"], ingested["by_kind"])
+            except Exception as exc:                # noqa: BLE001 — resilience
+                logging.error("knowledge ingestion failed: %s", exc)
             if not items:
                 # Sources responded, but there is no fresh evidence to support
                 # a macro direction. The rest of the committee may still assess
@@ -273,6 +320,29 @@ def _research_evidence(frames: dict, now: datetime) -> dict:
         evidence["fvg_m15"] = fvg_zones(m15)
         if h4 is not None:
             evidence["fib_m15"] = fib_features(m15, h4)
+
+    # Phase 3: per-timeframe market regime + multi-timeframe alignment.
+    # Both are INFORM-ONLY evidence for the committee — never a vote, never
+    # a standalone gate (mtf_context exports inform_only=True).
+    news_active = news_just_released(now)
+    regime_states = {}
+    for tf in ("M15", "H1", "H4", "D1"):
+        frame = frames.get(tf)
+        if frame is None or frame.empty:
+            continue
+        detector = REGIME_DETECTORS.setdefault(tf, RegimeDetector())
+        regime_states[tf] = detector.update(frame, news_window_active=news_active)
+    if regime_states:
+        evidence["regime"] = {tf: regime_evidence(state)
+                              for tf, state in regime_states.items()}
+        evidence["mtf_context"] = build_mtf_context(frames, regime_states)
+
+    # §6: retrieved knowledge with citations — local Ollama RAG over the
+    # provenance-carrying store, keyword fallback, always best-effort.
+    knowledge = _knowledge_context()
+    if knowledge:
+        evidence["knowledge"] = knowledge
+
     ctx = StrategyContext(now=now, server_utc_offset_hours=CFG.server_utc_offset_hours)
     signals = []
     for name, strategy in STRATEGIES.items():
@@ -317,6 +387,71 @@ def _research_evidence(frames: dict, now: datetime) -> dict:
     return evidence
 
 
+def _knowledge_context(query: str = "gold macro drivers federal reserve "
+                        "inflation real yields dollar outlook") -> dict:
+    """Cited knowledge retrieval for the committee (never a vote).
+
+    Local Ollama embeddings first; when they are unavailable the EXPLICIT
+    keyword fallback runs; every record keeps its full provenance.
+    """
+    global _RAG_INDEX
+    try:
+        if not KNOWLEDGE.search(limit=1):
+            return {}
+        if _RAG_INDEX is None:
+            _RAG_INDEX = RAGIndex(KNOWLEDGE)
+        bundle = _RAG_INDEX.retrieve_with_citations(query, k=4)
+    except RAGUnavailable:
+        hits = keyword_search(KNOWLEDGE, query, limit=4)
+        if not hits:
+            return {}
+        bundle = {"question": query,
+                  "answer_context": "\n\n".join(
+                      f"{i+1}. ({h.kind}, {h.reliability}) {h.source}: "
+                      f"{h.title}\n{h.content}\nsource: {h.url}"
+                      for i, h in enumerate(hits)),
+                  "citations": [{"record_id": h.record_id, "kind": h.kind,
+                                 "source": h.source, "url": h.url,
+                                 "reliability": h.reliability}
+                                for h in hits],
+                  "retrieval": "keyword_fallback"}
+    except Exception as exc:                        # noqa: BLE001 — resilience
+        logging.error("knowledge retrieval failed: %s", exc)
+        return {}
+    bundle["inform_only"] = True
+    bundle["note"] = ("retrieved research knowledge with citations; "
+                      "hypotheses (C_HYPOTHESIS) require validation before "
+                      "influencing decisions")
+    return bundle
+
+
+def _supervise(result: dict, research: dict, macro: dict, now: datetime,
+               stated_confidence: int):
+    """§20.A/B/C pipeline: reasoning summary -> critic -> supervisor.
+
+    Returns (supervision, critic_report, reasoning_summary). Any internal
+    failure fails CLOSED to FORCE_WAIT — a supervision layer that cannot
+    run must not become a rubber stamp.
+    """
+    try:
+        calibration = decision_calibration(JOURNAL, now.timestamp(),
+                                           stated_confidence)
+        summary = build_reasoning_summary(result, research, macro, calibration)
+        critic = ADVERSARIAL_CRITIC.critique(summary, result, research)
+        state = CalibrationState(
+            reliable=calibration["reliable"],
+            calibrated_probability=calibration["calibrated_probability"],
+            basis=calibration["basis"])
+        supervision = RESEARCH_SUPERVISOR.review(summary, critic,
+                                                 stated_confidence, state)
+        return supervision, critic, summary
+    except Exception as exc:                    # noqa: BLE001 — fail closed
+        logging.error("supervision layer failed (failing closed): %s", exc)
+        return (SupervisionVerdict(
+            "FORCE_WAIT", (f"supervision unavailable: {exc}",)),
+            None, None)
+
+
 def meeting() -> bool:
     now = datetime.now(timezone.utc)
     blocked = near_news(now)
@@ -340,6 +475,20 @@ def meeting() -> bool:
         if TELEGRAM.configured:
             TELEGRAM.send_text(message)
         return True
+
+    # §5 feedback loop: grade pending research signals against the fresh
+    # canonical-UTC M15 window (post-decision bars only). Tracking failures
+    # must never block the live cycle — grading is idempotent and resumable.
+    try:
+        graded = OUTCOME_TRACKER.run({SYMBOL: frames["M15"]})
+        if graded["graded"]:
+            STORE.append_event("outcome_tracker", dict(graded))
+            logging.info("outcome tracker: %s graded, %s open (journal: %s)",
+                         graded["graded"], outcome_summary(JOURNAL)["OPEN"],
+                         {k: v for k, v in graded.items()
+                          if k not in {"graded", "already_recorded", "still_open"}})
+    except Exception as exc:  # noqa: BLE001 — resilience: journal stays usable
+        logging.error("Outcome tracking failed: %s", exc)
 
     market = {tf: facts(frame) for tf, frame in frames.items()}
     research = _research_evidence(frames, now)
@@ -384,6 +533,44 @@ def meeting() -> bool:
     message = committee_summary(result)
     verdict = result["verdict"]
     final_decision = FinalDecision.model_validate(result["final_decision"])
+
+    # §20 meta-intelligence: structured reasoning -> adversarial critic ->
+    # research supervisor. The supervisor may reject the analysis, force
+    # WAIT, or cap the stated confidence; it can only REDUCE confidence,
+    # never inflate it. Fail-closed: if the supervision layer itself fails,
+    # no signal leaves this cycle.
+    supervision, critic_report, reasoning_summary = _supervise(
+        result, research, macro, now, final_decision.confidence)
+    if final_decision.decision in {"BUY", "SELL"}:
+        if supervision.blocks_signal:
+            blocked = final_decision.model_dump(mode="python")
+            blocked.update({
+                "decision": "WAIT",
+                "rationale": (f"Research Supervisor {supervision.verdict}: "
+                              + "; ".join(supervision.reasons))[:1500],
+            })
+            final_decision = FinalDecision.model_validate(blocked)
+            result["final_decision"] = final_decision.model_dump(mode="json")
+            STORE.append_event("supervisor_block", {
+                "verdict": supervision.verdict,
+                "unaddressed": list(supervision.unaddressed)[:5],
+                "reasons": [r[:300] for r in supervision.reasons[:5]]})
+            logging.warning("Research Supervisor %s: %s", supervision.verdict,
+                            "; ".join(supervision.reasons)[:400])
+        elif supervision.verdict == "DOWNGRADE_CONFIDENCE":
+            original_confidence = final_decision.confidence
+            downgraded = final_decision.model_dump(mode="python")
+            downgraded["confidence"] = supervision.confidence_cap
+            final_decision = FinalDecision.model_validate(downgraded)
+            result["final_decision"] = final_decision.model_dump(mode="json")
+            result["supervisor_downgrade"] = {
+                "original_confidence": original_confidence,
+                "capped_at": supervision.confidence_cap,
+                "reasons": [r[:300] for r in supervision.reasons[:5]]}
+            STORE.append_event("supervisor_downgrade", dict(
+                result["supervisor_downgrade"]))
+    message += f"\nالمشرف البحثي: {supervision.verdict}"
+
     STORE.append_event("committee_meeting", result)
     STORE.append_event("final_decision", final_decision.model_dump(mode="json"))
     session_label = next((name for name in ("asia", "london", "newyork_am", "newyork_pm")
@@ -396,13 +583,28 @@ def meeting() -> bool:
             committee={"initial": result["initial"], "debate": result["debate"],
                        "red_team": result["red_team"],
                        "chair_verdict": result["chair_verdict"],
-                       "final_decision": result["final_decision"]},
+                       "final_decision": result["final_decision"],
+                       "adversarial_critic": critic_report.audit()
+                       if critic_report else {"error": "unavailable"},
+                       "research_supervisor": supervision.audit()},
             model_provider=LLM_PROVIDER,
+            prompt_version=METHOD_FINGERPRINT,
             calendar_context=macro,
         )
         JOURNAL.attach_snapshot(decision_id, "market", market)
         JOURNAL.attach_snapshot(decision_id, "features", research)
         JOURNAL.attach_snapshot(decision_id, "macro", macro)
+        if reasoning_summary is not None:
+            # §20.F: the auditable reasoning record — hypotheses, evidence
+            # ledgers, contradictions, uncertainty drivers, critic and
+            # supervisor verdicts, the method that produced it, all
+            # reconstructable from this payload.
+            JOURNAL.attach_snapshot(decision_id, "reasoning", {
+                **reasoning_summary.audit_payload(),
+                "method": METHOD_SIGNATURE,
+                "adversarial_critic": critic_report.audit()
+                if critic_report else {"error": "unavailable"},
+                "research_supervisor": supervision.audit()})
     except JournalError as exc:
         logging.error("Decision journal record failed: %s", exc)
 
@@ -412,12 +614,21 @@ def meeting() -> bool:
     asia = sessions.get("asia_session") or {}
     h1_structure = research.get("structure_h1") or {}
     fib_evidence = research.get("fib_m15") or {}
+    regime_evidence_map = research.get("regime") or {}
+    mtf = research.get("mtf_context") or {}
     update_dashboard(
         generated_at=now.isoformat(timespec="seconds"),
         market={"symbol": SYMBOL,
                 "last_closed_bar": canonical_bar_display(
                     int(frames["H1"].time.iloc[-1])),
                 "atr_h1": market["H1"]["trend"]["atr14"]},
+        regime={"label": (regime_evidence_map.get("H1") or {}).get("label"),
+                "confidence": (regime_evidence_map.get("H1") or {}).get("confidence"),
+                "drift_summary": ((regime_evidence_map.get("H1") or {})
+                                  .get("drift") or {}).get("summary"),
+                "mtf_alignment": mtf.get("alignment"),
+                "confluence_score": mtf.get("confluence_score"),
+                "inform_only": True},
         structure={"trend": h1_structure.get("trend"),
                    "premium_discount": None,
                    "liquidity": {"pdh": prior_day.get("high"),
@@ -515,7 +726,15 @@ def meeting() -> bool:
                         "volume": float(plan["volume"]),
                         "entry_reference": float(plan["entry_reference"]),
                         "stop_loss": float(plan["stop_loss"]),
-                        "take_profit": float(plan["take_profit"])})
+                        "take_profit": float(plan["take_profit"]),
+                        "entry_type": "MARKET",
+                        # Decision instant for no-look-ahead grading: the last
+                        # M15 bar that was CLOSED when the committee decided.
+                        "as_of": int(frames["M15"].time.iloc[-1]),
+                        "supervisor_verdict": supervision.verdict,
+                        **({"supervisor_confidence_cap":
+                            supervision.confidence_cap}
+                           if supervision.confidence_cap is not None else {})})
         except JournalError as exc:
             logging.error("Decision journal finalize failed: %s", exc)
     text = (
@@ -583,7 +802,8 @@ def _maybe_send_daily_summary() -> None:
         name = event["event"]
         if name == "committee_meeting":
             counts["meetings"] += 1
-        elif name in {"calendar_block", "macro_block", "mtf_sync_block", "market_snapshot_block"}:
+        elif name in {"calendar_block", "macro_block", "mtf_sync_block",
+                      "market_snapshot_block", "supervisor_block"}:
             counts["no_trade_events"] += 1
         elif name == "risk_veto":
             counts["risk_vetoes"] += 1
@@ -591,6 +811,10 @@ def _maybe_send_daily_summary() -> None:
             counts["expired_approvals"] += 1
         elif name == "order_sent":
             counts["orders_sent"] += 1
+    try:
+        counts["outcomes"] = outcome_summary(JOURNAL)
+    except Exception as exc:                        # noqa: BLE001 — digest only
+        logging.error("outcome summary failed: %s", exc)
     if TELEGRAM.configured:
         TELEGRAM.send_text(daily_summary(counts))
     LAST_SUMMARY_DAY = day_key

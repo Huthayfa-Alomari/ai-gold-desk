@@ -38,6 +38,13 @@ def daily_summary(stats: dict) -> str:
     errors = stats.get("errors", 0)
     if errors:
         lines.append(f"أخطاء وقت التشغيل: {errors}")
+    outcomes = stats.get("outcomes") or {}
+    if outcomes.get("total"):
+        # Hypothetical research outcomes only — never executed trades.
+        lines.append(
+            f"نتائج بحثية افتراضية: TP1 {outcomes.get('TP1', 0)} | "
+            f"SL {outcomes.get('SL', 0)} | مفتوحة {outcomes.get('OPEN', 0)}"
+        )
     return "\n".join(lines)
 
 
