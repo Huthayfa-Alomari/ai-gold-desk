@@ -16,6 +16,16 @@ And the binding rule: a decision is NOT allowed to pass merely because a
 majority of analysts agreed with it — headcount is not evidence. The
 critic produces objections; the Research Supervisor decides what happens
 to them. High-severity objections cannot be outvoted by anyone.
+
+WHAT THIS IS (PR #8 §9, stated plainly): a DETERMINISTIC CODE-RULE layer,
+not an AI model. Every objection it raises is the output of fixed, named
+rules over the structured summary — fully reproducible, auditable in
+source, and identical on every run for the same inputs. The only AI
+models in this engine are the committee's LLM analysts; this layer and
+the supervisor exist precisely so their output is challenged by rules
+that cannot be talked around. An optional advisory LLM reviewer exists
+separately (advisory_reviewer) and can never remove an objection raised
+here.
 """
 from __future__ import annotations
 
