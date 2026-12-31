@@ -41,12 +41,17 @@ ACCEPTANCE_CRITERIA = {
     "min_trades": 100,
     "min_sufficient_folds": 3,
     "min_mean_oos_expectancy_r": 0.05,
-    "max_risk_of_ruin": 0.05,          # base scenario
+    # PR #8 §6: this bars the DRAWDOWN-THRESHOLD probability — P(max
+    # additive-R drawdown >= drawdown_threshold_r) under the base block
+    # bootstrap — which is what the old name mislabelled "risk of ruin".
+    # True ruin needs the explicit account model and is reported alongside,
+    # never gated on here.
+    "max_p_drawdown_threshold": 0.05,
     "require_positive_under_stress": True,   # combined_worst net p50 > 0
 }
 
 
-# ── acceptance ────────────────────────────────────────────────
+# ── acceptance ────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
 class Criterion:
@@ -80,10 +85,14 @@ def acceptance(report: dict,
         f"mean OOS expectancy >= {criteria['min_mean_oos_expectancy_r']}R",
         oos, None if oos is None else
         oos >= criteria["min_mean_oos_expectancy_r"]))
-    ruin = base.get("risk_of_ruin")
+    threshold = base.get("drawdown_threshold_r")
+    p_dd = base.get("p_drawdown_threshold")
+    bar = criteria["max_p_drawdown_threshold"]
     checks.append(Criterion(
-        "max_risk_of_ruin", f"risk of ruin <= {criteria['max_risk_of_ruin']:.0%}",
-        ruin, None if ruin is None else ruin <= criteria["max_risk_of_ruin"]))
+        "max_p_drawdown_threshold",
+        f"P(max drawdown >= {threshold}R) <= {bar:.0%}" if threshold is not None
+        else f"drawdown-threshold probability <= {bar:.0%}",
+        p_dd, None if p_dd is None else p_dd <= bar))
     if criteria["require_positive_under_stress"]:
         worst_p50 = worst.get("net_r_p50")
         checks.append(Criterion(
@@ -105,7 +114,7 @@ def acceptance(report: dict,
     }
 
 
-# ── leaderboard ───────────────────────────────────────────────
+# ── leaderboard ───────────────────────────────────────────────────────
 
 def evaluate_competitor(trades: pd.DataFrame, bars: pd.DataFrame | None = None,
                         **validation_kwargs) -> dict:
@@ -137,6 +146,8 @@ def leaderboard(competitors: dict[str, pd.DataFrame],
                 "mean_oos_expectancy_r":
                     report["walk_forward"]["summary"].get("mean_oos_expectancy_r")
                     if report.get("walk_forward") else None,
+                "p_drawdown_threshold": (report.get("monte_carlo") or {}).get(
+                    "base", {}).get("p_drawdown_threshold"),
                 "risk_of_ruin": (report.get("monte_carlo") or {}).get(
                     "base", {}).get("risk_of_ruin"),
                 "verdict": report["verdict"]["status"],
@@ -148,7 +159,8 @@ def leaderboard(competitors: dict[str, pd.DataFrame],
             logger.error("competitor %s failed validation: %s", name, exc)
             entries.append({"name": name, "role": (roles or {}).get(name),
                             "trades": 0, "mean_oos_expectancy_r": None,
-                            "risk_of_ruin": None, "verdict": "INVALID",
+                            "p_drawdown_threshold": None, "risk_of_ruin": None,
+                            "verdict": "INVALID",
                             "acceptance_pass": False, "valid": False,
                             "error": str(exc)[:300]})
 
@@ -170,7 +182,7 @@ def leaderboard(competitors: dict[str, pd.DataFrame],
     }
 
 
-# ── promotion advisory (manual, never automatic) ──────────────────
+# ── promotion advisory (manual, never automatic) ──────────────────────
 
 def promotion_advisory(champion_report: dict, challenger_report: dict,
                        challenger_name: str = "challenger") -> dict:
@@ -185,6 +197,10 @@ def promotion_advisory(champion_report: dict, challenger_report: dict,
         "summary", {}).get("mean_oos_expectancy_r")
     chal_oos = (challenger_report.get("walk_forward") or {}).get(
         "summary", {}).get("mean_oos_expectancy_r")
+    champ_dd = (champion_report.get("monte_carlo") or {}).get(
+        "base", {}).get("p_drawdown_threshold")
+    chal_dd = (challenger_report.get("monte_carlo") or {}).get(
+        "base", {}).get("p_drawdown_threshold")
     champ_ruin = (champion_report.get("monte_carlo") or {}).get(
         "base", {}).get("risk_of_ruin")
     chal_ruin = (challenger_report.get("monte_carlo") or {}).get(
@@ -193,6 +209,9 @@ def promotion_advisory(champion_report: dict, challenger_report: dict,
     beats_on: list[str] = []
     if chal_oos is not None and champ_oos is not None and chal_oos > champ_oos:
         beats_on.append(f"mean OOS expectancy ({chal_oos}R vs {champ_oos}R)")
+    if chal_dd is not None and champ_dd is not None and chal_dd < champ_dd:
+        beats_on.append(f"drawdown-threshold probability ({chal_dd:.1%} vs "
+                        f"{champ_dd:.1%})")
     if chal_ruin is not None and champ_ruin is not None and chal_ruin < champ_ruin:
         beats_on.append(f"risk of ruin ({chal_ruin:.1%} vs {champ_ruin:.1%})")
 
@@ -215,6 +234,8 @@ def promotion_advisory(champion_report: dict, challenger_report: dict,
         "beats_champion_on": beats_on,
         "champion_mean_oos_r": champ_oos,
         "challenger_mean_oos_r": chal_oos,
+        "champion_p_drawdown_threshold": champ_dd,
+        "challenger_p_drawdown_threshold": chal_dd,
         "champion_risk_of_ruin": champ_ruin,
         "challenger_risk_of_ruin": chal_ruin,
         "recommendation": recommendation,

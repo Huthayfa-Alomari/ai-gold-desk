@@ -8,7 +8,21 @@ One entry point assembles the honest research verdict for a trade list:
 - `m15.csv` (optional, canonical-UTC `time` column) enables point-in-time
   regime labels and the per-fold regime breakdown.
 - The report embeds every input assumption (folds, embargo hours, block
-  length, simulations, seed) so any figure can be reproduced.
+  length, simulations, seed, drawdown threshold, ruin model) so any figure
+  can be reproduced.
+
+PR #8 §6:
+
+- Profit factor (with the ``undefined_no_gross_loss`` sentinel), R
+  drawdown (magnitude, duration, recovery) and the full expectancy suite
+  are reported for the whole sample, PER FOLD, and POOLED OOS — always on
+  completed trades, always with trade counts.
+- Monte Carlo separates the drawdown-THRESHOLD probability from TRUE risk
+  of ruin: ruin is computed only under the explicit ``ruin_model``
+  assumptions, which are embedded in the report verbatim.
+- Simulation defaults are unified with montecarlo (DEFAULT_BLOCK_SIMULATIONS
+  is the canonical count); the actual count and seed used are stated in
+  every result.
 
 The verdict is deliberately conservative: small samples, folds without
 enough trades, or a stress-negative expectancy publish INSUFFICIENT /
@@ -24,26 +38,39 @@ from pathlib import Path
 import pandas as pd
 
 from market_regime import label_trades
-from montecarlo import DEFAULT_BLOCK_SIMULATIONS, block_bootstrap, stress_table
-from walkforward import (MIN_FOLD_TRADES, minimum_sample_gate,
+from montecarlo import (DEFAULT_BLOCK_SIMULATIONS, DRAWDOWN_THRESHOLD_R,
+                        block_bootstrap, stress_table)
+from risk_metrics import expectancy_suite, max_drawdown_r
+from walkforward import (MIN_FOLD_TRADES, minimum_sample_gate, pooled_oos,
                          purged_summary, purged_walk_forward, wilson_ci)
 
 DEFAULT_FOLDS = 6
-DEFAULT_SIMULATIONS = 2000          # per scenario; 10k available on demand
+# Unified with montecarlo: one canonical simulation count, actually used
+# and reported — no per-module 2000/10000 drift.
+DEFAULT_SIMULATIONS = DEFAULT_BLOCK_SIMULATIONS
 DEFAULT_EMBARGO_HOURS = 12.0
+# The ONLY account model under which "risk of ruin" is computed. 1% risk
+# per trade on compounded equity; ruin declared at half the account. These
+# are RESEARCH assumptions, embedded verbatim in every report that uses
+# them — R-unit resampling alone cannot define ruin.
+DEFAULT_RUIN_MODEL = {"risk_fraction_per_trade": 0.01,
+                      "ruin_equity_fraction": 0.50}
 
 
 def validate(trades: pd.DataFrame, bars: pd.DataFrame | None = None, *,
              folds: int = DEFAULT_FOLDS, mode: str = "rolling",
              embargo_hours: float = DEFAULT_EMBARGO_HOURS,
              simulations: int = DEFAULT_SIMULATIONS,
-             seed: int = 11, min_fold_trades: int = MIN_FOLD_TRADES) -> dict:
+             seed: int = 11, min_fold_trades: int = MIN_FOLD_TRADES,
+             drawdown_threshold_r: float = DRAWDOWN_THRESHOLD_R,
+             ruin_model: dict | None = DEFAULT_RUIN_MODEL) -> dict:
     """Assemble the full validation report for one strategy's trade list."""
     generated = datetime.now(timezone.utc).isoformat(timespec="seconds")
     realized = trades[trades.r.notna()] if "r" in trades.columns else trades
     n = len(realized)
     wins = int((realized.r > 0).sum()) if n else 0
     sample_gate = minimum_sample_gate(n, min_fold_trades)
+    r_series = realized.r.to_numpy(dtype=float) if n else []
 
     report: dict = {
         "generated_at": generated,
@@ -51,7 +78,9 @@ def validate(trades: pd.DataFrame, bars: pd.DataFrame | None = None, *,
         "assumptions": {"folds": folds, "mode": mode,
                         "embargo_hours": embargo_hours,
                         "simulations": simulations, "seed": seed,
-                        "min_fold_trades": min_fold_trades},
+                        "min_fold_trades": min_fold_trades,
+                        "drawdown_threshold_r": drawdown_threshold_r,
+                        "ruin_model": ruin_model},
         "sample": {"trades": n,
                    "first_opened": float(realized.opened.min()) if n else None,
                    "last_opened": float(realized.opened.max()) if n else None,
@@ -60,6 +89,12 @@ def validate(trades: pd.DataFrame, bars: pd.DataFrame | None = None, *,
                    "expectancy_r": round(float(realized.r.mean()), 3) if n else None},
         "gates": {"minimum_sample": sample_gate},
     }
+    if n:
+        # §6: full metric suite on the whole realized sample.
+        report["sample"]["metrics"] = {
+            "expectancy": expectancy_suite(r_series),
+            "max_drawdown": max_drawdown_r(r_series),
+        }
 
     if n == 0:
         report["verdict"] = {"status": "INSUFFICIENT_DATA",
@@ -74,11 +109,19 @@ def validate(trades: pd.DataFrame, bars: pd.DataFrame | None = None, *,
     report["walk_forward"] = {
         "folds": [f.__dict__ for f in fold_results],
         "summary": purged_summary(fold_results),
+        # §6: pooled OOS — per-fold windows are small by construction; the
+        # pooled view carries the honest sample size.
+        "pooled_oos": pooled_oos(labelled, fold_results,
+                                 embargo_hours=embargo_hours),
     }
     report["monte_carlo"] = {
-        "base": block_bootstrap(realized, simulations=simulations,
-                                seed=seed).__dict__,
-        "stress_table": stress_table(realized, simulations=simulations, seed=seed),
+        "base": block_bootstrap(realized, simulations=simulations, seed=seed,
+                                drawdown_threshold_r=drawdown_threshold_r,
+                                ruin_model=ruin_model).__dict__,
+        "stress_table": stress_table(realized, simulations=simulations,
+                                     seed=seed,
+                                     drawdown_threshold_r=drawdown_threshold_r,
+                                     ruin_model=ruin_model),
     }
 
     summary = report["walk_forward"]["summary"]
@@ -97,12 +140,22 @@ def validate(trades: pd.DataFrame, bars: pd.DataFrame | None = None, *,
     else:
         worst = report["monte_carlo"]["stress_table"]["combined_worst"]
         status = "STRESSED" if worst["net_r_p50"] <= 0 else "PROVISIONAL"
+        # §6: drawdown-threshold probability is NOT called ruin here; true
+        # ruin (when computed) is quoted with its explicit model.
         statement = (f"positive expectancy survives "
                      f"{'some but not all' if status == 'STRESSED' else 'all'} "
-                     f"stress scenarios; ruin probability "
-                     f"{base['risk_of_ruin']:.1%} at "
-                     f"{base['max_dd_r_p95']:.1f}R p95 drawdown — research "
-                     "context only, never a trading recommendation")
+                     f"stress scenarios; P(drawdown >= "
+                     f"{base['drawdown_threshold_r']:.0f}R) = "
+                     f"{base['p_drawdown_threshold']:.1%} "
+                     f"({base['simulations']} simulations, seed "
+                     f"{base['seed']}); p95 drawdown "
+                     f"{base['max_dd_r_p95']:.1f}R")
+        if base.get("risk_of_ruin") is not None:
+            statement += (f"; risk of ruin {base['risk_of_ruin']:.1%} under "
+                          f"{base['ruin_model']} — research context only, "
+                          "never a trading recommendation")
+        else:
+            statement += " — research context only, never a trading recommendation"
     report["verdict"] = {"status": status, "statement": statement}
     return report
 
