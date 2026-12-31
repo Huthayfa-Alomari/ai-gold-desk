@@ -74,7 +74,11 @@ def research_contested():
         "mtf_context": {"alignment": "CONFLICTING", "confluence_score": 40,
                         "conflicts": [{"pair": ["H1", "D1"]}],
                         "htf_bias": {"direction": "bearish"}},
-        "learning": {"similar_cases": {"count": 3, "win_rate": 0.33}},
+        "learning": {"similar_cases": {
+            # Unified similar-cases contract (PR #8 §5)
+            "comparable_cases": 8, "neighbors_used": 5, "decisive_cases": 3,
+            "tp1_count": 1, "sl_count": 2, "win_rate": 0.33,
+            "win_rate_unit": "fraction_0_to_1", "sample_sufficient": False}},
     }
 
 
@@ -390,12 +394,34 @@ def test_weak_similar_cases_add_downgrade_reason():
     research = research_contested()
     research["mtf_context"] = research_clean()["mtf_context"]   # calm MTF
     research["regime"]["H1"] = {"label": "sideways_range", "confidence": 70}
-    research["learning"] = {"similar_cases": {"count": 8, "win_rate": 0.25}}
+    # Unified contract: win_rate is a fraction over decisive cases only.
+    research["learning"] = {"similar_cases": {
+        "comparable_cases": 12, "neighbors_used": 8, "decisive_cases": 8,
+        "tp1_count": 2, "sl_count": 6, "win_rate": 0.25,
+        "win_rate_unit": "fraction_0_to_1", "sample_sufficient": True}}
     summary = build_reasoning_summary(committee, research, MACRO_OK)
     critic = CRITIC.critique(summary, committee, research)
     verdict = SUPERVISOR.review(summary, critic, 65)
     assert verdict.verdict == "DOWNGRADE_CONFIDENCE"
-    assert any("similar historical cases" in r for r in verdict.reasons)
+    assert any("similar historical cases won only 25% of 8 decisive cases"
+               in r for r in verdict.reasons)
+
+
+def test_similar_cases_downgrade_gated_on_decisive_sample():
+    """Non-decisive neighbours never inflate the gate: 8 neighbours but only
+    3 decisive -> below SIMILAR_MIN_SAMPLE -> no downgrade from history."""
+    committee = committee_clean()
+    research = research_contested()
+    research["mtf_context"] = research_clean()["mtf_context"]   # calm MTF
+    research["regime"]["H1"] = {"label": "sideways_range", "confidence": 70}
+    research["learning"] = {"similar_cases": {
+        "comparable_cases": 12, "neighbors_used": 8, "decisive_cases": 3,
+        "tp1_count": 0, "sl_count": 3, "win_rate": 0.0,
+        "win_rate_unit": "fraction_0_to_1", "sample_sufficient": False}}
+    summary = build_reasoning_summary(committee, research, MACRO_OK)
+    critic = CRITIC.critique(summary, committee, research)
+    verdict = SUPERVISOR.review(summary, critic, 65)
+    assert not any("similar historical cases won" in r for r in verdict.reasons)
 
 
 def test_unreliable_high_confidence_is_downgraded():
@@ -435,3 +461,59 @@ def test_verdict_is_immutable():
     verdict = review_contested()
     with pytest.raises(Exception):
         verdict.verdict = "APPROVE"
+
+
+# ── PR #8 §5: real recall() output flows through the layers ──────────
+
+def test_real_recall_output_drives_supervisor_downgrade(tmp_path, monkeypatch):
+    """Integration: a REAL SimilarCaseMemory.recall() payload — produced from
+    journal records with graded outcomes — flows unchanged through
+    structured reasoning into the research supervisor. Weak decisive
+    history (1 TP1 / 4 SL) must surface as a supervisor downgrade reason."""
+    from types import SimpleNamespace
+
+    import decision_journal as dj
+    from decision_journal import DecisionJournal
+    from learning import SimilarCaseMemory
+
+    class FakeClock:
+        now = 1_000_000.0
+
+        def __call__(self):
+            return self.now
+
+    clock = FakeClock()
+    monkeypatch.setattr(dj, "time", SimpleNamespace(time=clock))
+    journal = DecisionJournal(str(tmp_path / "similar.db"))
+    journal.clock = clock
+
+    features = {"atr": 10.0, "rsi": 55.0}
+    for i, outcome in enumerate(["TP1", "SL", "SL", "SL", "SL"]):
+        clock.now = float(1000 + i)
+        did = journal.record_cycle(
+            symbol="XAUUSD", session="newyork_am", bar_ts=1000 + i,
+            data_quality="OK", committee={}, signal={"decision": "BUY"})
+        journal.attach_snapshot(did, "features", features)
+        journal.record_outcome(did, {"outcome": outcome})
+
+    memory = SimilarCaseMemory(journal, k=5, min_cases=5, min_decisive=5)
+    similar = memory.recall(features, as_of=999_999)
+    # The unified contract, computed from real journal data.
+    assert similar is not None
+    assert similar["comparable_cases"] == 5 and similar["neighbors_used"] == 5
+    assert similar["decisive_cases"] == 5
+    assert similar["tp1_count"] == 1 and similar["sl_count"] == 4
+    assert similar["win_rate"] == 0.2
+    assert similar["win_rate_unit"] == "fraction_0_to_1"
+    assert similar["sample_sufficient"] is True
+
+    research = research_clean()
+    research["learning"] = {"similar_cases": similar}
+    committee = committee_clean()
+    summary = build_reasoning_summary(committee, research, MACRO_OK)
+    assert summary.information_quality["similar_cases_count"] == 5
+    assert summary.historical_comparison is similar   # passes through UNCHANGED
+    critic = CRITIC.critique(summary, committee, research)
+    verdict = SUPERVISOR.review(summary, critic, 70)
+    assert verdict.verdict == "DOWNGRADE_CONFIDENCE"
+    assert any("won only 20% of 5 decisive cases" in r for r in verdict.reasons)
