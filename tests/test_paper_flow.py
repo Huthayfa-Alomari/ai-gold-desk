@@ -123,9 +123,15 @@ def test_meeting_approval_finishes_in_dry_run_without_order_send(monkeypatch):
     }
     final = build_final_decision(chair, {"should_block": False}, ttl_seconds=90)
     committee_result = {
-        "initial": {name: {"direction": "BUY", "confidence": 70} for name in SCHOOLS},
+        # §20: evidence + invalidation per analyst so the decision is
+        # supervisable (a bare majority with no evidence is force-waited).
+        "initial": {name: {"direction": "BUY", "confidence": 70,
+                           "evidence": [f"{name} confirmed signal"],
+                           "invalidation": "structure invalidation"}
+                    for name in SCHOOLS},
         "debate": {name: {"direction": "BUY", "confidence": 70} for name in SCHOOLS},
-        "red_team": {"should_block": False, "conclusion": "No blocking issue"},
+        "red_team": {"should_block": False, "failure_modes": ["news spike"],
+                     "conclusion": "No blocking issue"},
         "chair_verdict": chair,
         "verdict": chair,
         "final_decision": final,

@@ -19,6 +19,10 @@ def sample_state():
         "generated_at": "2026-06-10T12:00:00+00:00",
         "market": {"symbol": "XAUUSD", "price": 2345.6, "spread_points": 32,
                    "last_closed_bar": "2026-06-10 11:00", "atr_h1": 12.4},
+        "regime": {"label": "strong_up_trend", "confidence": 88,
+                   "drift_summary": "trend_strengthening",
+                   "mtf_alignment": "ALIGNED_BUY", "confluence_score": 100,
+                   "inform_only": True},
         "structure": {"trend": "bullish", "premium_discount": "discount",
                        "liquidity": {"pdh": 2360.0, "pdl": 2330.5,
                                       "asia_high": 2348.2, "asia_low": 2341.0}},
@@ -114,3 +118,15 @@ def test_truncate_for_telegram_bounds_length():
     short = truncate_for_telegram(long_text)
     assert len(short) <= 3900
     assert truncate_for_telegram("short") == "short"
+
+
+def test_dashboard_renders_regime_context_section():
+    """Phase 3: the regime section shows label, drift and MTF alignment."""
+    html = render_html(sample_state())
+    assert "strong_up_trend" in html
+    assert "88%" in html
+    assert "trend_strengthening" in html
+    assert "ALIGNED_BUY" in html
+    assert "100%" in html
+    # The section title states its non-voting role explicitly.
+    assert SECTION_TITLES["regime"] in html
