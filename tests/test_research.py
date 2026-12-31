@@ -95,11 +95,19 @@ def test_monte_carlo_percentiles_order_and_ruin():
     result = simulate(WINNING, simulations=500, seed=1)
     assert result.net_r_p05 <= result.net_r_p50 <= result.net_r_p95
     assert result.max_dd_r_p50 <= result.max_dd_r_p95
-    assert 0 <= result.risk_of_ruin <= 1
+    # §6: without an account model there is NO ruin claim; the drawdown
+    # threshold probability is what the R-unit simulation can honestly say.
+    assert result.risk_of_ruin is None and result.ruin_model is None
+    assert 0 <= result.p_drawdown_threshold <= 1
     assert result.worst_losing_streak >= 1
     assert result.insufficient_data is False
+    # Under an explicit account model, ruin is a probability in [0, 1].
+    model = {"risk_fraction_per_trade": 0.01, "ruin_equity_fraction": 0.5}
+    modelled = simulate(WINNING, simulations=500, seed=1, ruin_model=model)
+    assert modelled.ruin_model == model
+    assert 0 <= modelled.risk_of_ruin <= 1
     # A losing sequence drags the median net negative.
-    disaster = simulate(LOSING, simulations=300, seed=2, ruin_dd_r=5.0)
+    disaster = simulate(LOSING, simulations=300, seed=2, drawdown_threshold_r=5.0)
     assert disaster.net_r_p50 < 0
 
 
