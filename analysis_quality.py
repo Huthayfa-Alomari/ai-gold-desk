@@ -104,13 +104,25 @@ def evidence_usefulness(journal, *, min_group: int = MIN_GROUP_SAMPLE) -> dict:
 # ── which analysts added predictive value ─────────────────────────────
 
 def analyst_value_added(journal, *, min_sample: int = MIN_GROUP_SAMPLE) -> dict:
-    """Per analyst: win rate when their direction matched the traded side,
-    against the base rate of all completed decisive decisions. Only sides
-    the analyst agreed with grade them (an opposing call is not tested)."""
+    """Per analyst, TWO labelled views (PR #8 §7):
+
+    - agreement (the ``n``/``win_rate``/``value_added_vs_base`` fields):
+      win rate when the analyst's direction MATCHED the traded side,
+      against the base rate of all completed decisive decisions. Only
+      sides the analyst agreed with grade them — a dissenting call is NOT
+      tested and is never counted as a failure here.
+    - independent (the ``independent_*`` fields): directional accuracy
+      over ALL decisive decisions, where the realised move (TP1 = traded
+      side, SL = opposite) grades every analyst INCLUDING dissenters.
+      Approximate for dissenters (the outcome's timing and levels belong
+      to the traded plan, not theirs); reported separately so neither
+      view is read as the other.
+    """
     records = _decisive(_completed(journal))
     base_wins = sum(1 for r in records if _won(r))
     base_rate = base_wins / len(records) if records else None
     per_analyst: dict[str, dict[str, int]] = {}
+    independent: dict[str, dict[str, int]] = {}
     for record in records:
         won = _won(record)
         side = (record.get("signal") or {}).get("decision") or \
@@ -118,29 +130,62 @@ def analyst_value_added(journal, *, min_sample: int = MIN_GROUP_SAMPLE) -> dict:
             .get("decision")
         if side not in {"BUY", "SELL"}:
             continue
+        opposite = "SELL" if side == "BUY" else "BUY"
+        realised = side if won else opposite
         for role, first in ((record.get("committee") or {})
                             .get("initial") or {}).items():
-            if (first or {}).get("direction") != side:
-                continue
-            slot = per_analyst.setdefault(str(role), {"win": 0, "n": 0})
-            slot["n"] += 1
-            if won:
-                slot["win"] += 1
+            direction = (first or {}).get("direction")
+            if direction == side:
+                slot = per_analyst.setdefault(str(role), {"win": 0, "n": 0})
+                slot["n"] += 1
+                if won:
+                    slot["win"] += 1
+            if direction in {"BUY", "SELL"}:
+                islot = independent.setdefault(str(role),
+                                               {"right": 0, "n": 0})
+                islot["n"] += 1
+                if direction == realised:
+                    islot["right"] += 1
     analysts: dict[str, Any] = {}
-    for role, slot in sorted(per_analyst.items()):
-        if slot["n"] < min_sample:
-            analysts[role] = {"n": slot["n"], "below_min_sample": True}
-            continue
-        rate = slot["win"] / slot["n"]
-        ci = wilson_ci(slot["win"], slot["n"])
-        analysts[role] = {
-            "n": slot["n"], "win_rate": round(rate, 3),
-            "wilson_95": [round(c, 3) for c in ci] if ci else None,
-            "value_added_vs_base":
-                round(rate - base_rate, 3) if base_rate is not None else None}
+    # Pure dissenters (no endorsed trade) still appear via the independent
+    # view — they were never graded by the committee, but the market
+    # graded their direction on every decisive decision.
+    for role in sorted(set(per_analyst) | set(independent)):
+        slot = per_analyst.get(role)
+        entry: dict[str, Any] = {}
+        if slot is not None:
+            if slot["n"] < min_sample:
+                entry = {"n": slot["n"], "below_min_sample": True}
+            else:
+                rate = slot["win"] / slot["n"]
+                ci = wilson_ci(slot["win"], slot["n"])
+                entry = {
+                    "n": slot["n"], "win_rate": round(rate, 3),
+                    "wilson_95": [round(c, 3) for c in ci] if ci else None,
+                    "value_added_vs_base":
+                        round(rate - base_rate, 3)
+                        if base_rate is not None else None}
+        islot = independent.get(role)
+        if islot and islot["n"] >= min_sample:
+            irate = islot["right"] / islot["n"]
+            ici = wilson_ci(islot["right"], islot["n"])
+            entry["independent_n"] = islot["n"]
+            entry["independent_accuracy"] = round(irate, 3)
+            entry["independent_wilson_95"] = [round(c, 3) for c in ici] \
+                if ici else None
+        if entry:
+            analysts[role] = entry
     return {"decisions": len(records),
             "base_win_rate": round(base_rate, 3) if base_rate is not None
             else None,
+            "measurement": {
+                "agreement": "graded only on trades whose traded side the "
+                             "analyst endorsed; dissenters are not tested "
+                             "there (never failed for dissenting)",
+                "independent": "all decisive decisions grade each analyst's "
+                               "direction against the realised move; "
+                               "approximate for dissenters",
+            },
             "analysts": analysts}
 
 

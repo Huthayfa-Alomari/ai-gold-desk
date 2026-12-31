@@ -110,6 +110,40 @@ def test_analyst_value_added_beats_base_rate(journal):
     assert report["analysts"]["trend"].get("below_min_sample") is True
 
 
+def test_analyst_value_added_independent_view_grades_dissenters(journal):
+    """§7: a dissenter has NO agreement sample (never failed for
+    dissenting) but IS graded independently against the realised move."""
+    for i, outcome in enumerate(["TP1", "TP1", "TP1", "TP1", "SL", "SL"]):
+        journal.clock.now = 1000 + i
+        committee = {"initial": {
+            "smc_ict": {"direction": "BUY", "confidence": 70,
+                        "evidence": [], "invalidation": "i"},
+            "bear": {"direction": "SELL", "confidence": 65,
+                     "evidence": [], "invalidation": "i"}},
+            "debate": {}, "red_team": {"should_block": False},
+            "chair_verdict": {},
+            "final_decision": {"decision": "BUY", "confidence": 70}}
+        did = journal.record_cycle(
+            symbol="XAUUSD", session="test", bar_ts=1000 + i,
+            data_quality="OK", committee=committee,
+            signal={"decision": "BUY"})
+        journal.record_outcome(did, {"outcome": outcome})
+    report = analyst_value_added(journal)
+    # Agreement view: only the endorser is graded.
+    smc = report["analysts"]["smc_ict"]
+    assert smc["n"] == 6
+    bear = report["analysts"]["bear"]
+    assert "win_rate" not in bear and "value_added_vs_base" not in bear
+    # Independent view: the market graded both. Realised = BUYx4, SELLx2.
+    assert bear["independent_n"] == 6
+    assert bear["independent_accuracy"] == pytest.approx(2 / 6, abs=0.001)
+    assert smc["independent_n"] == 6
+    assert smc["independent_accuracy"] == pytest.approx(4 / 6, abs=0.001)
+    # The two measurements are labelled so neither is read as the other.
+    assert "endorsed" in report["measurement"]["agreement"]
+    assert "realised move" in report["measurement"]["independent"]
+
+
 # ── recurring errors by market context ────────────────────────────────
 
 def test_recurring_errors_groups_by_regime_and_alignment(journal):

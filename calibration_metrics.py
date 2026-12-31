@@ -1,7 +1,7 @@
 """Calibration metrics (§20.D): LLM confidence is NOT a probability.
 
 An LLM's stated confidence is an opinion. A probability is a frequency.
-This module converts the former towards the latter using the ONLY honest
+This module converts the former toward the latter using the ONLY honest
 source — qualified historical outcomes — and refuses to produce a number
 when the history is too thin:
 
@@ -109,7 +109,13 @@ def calibrate_confidence(stated: float, records: list[dict],
 def decision_records(journal, as_of: float) -> list[dict]:
     """(stated confidence, outcome) for FINAL decisions completed before
     as_of — the committee-level calibration base. Only decisive outcomes
-    (TP1/SL) count; OPEN/AMBIGUOUS/expired carry no probability lesson."""
+    (TP1/SL) count; OPEN/AMBIGUOUS/expired carry no probability lesson.
+
+    No analyst selection applies here: this grades the COMMITTEE'S OWN
+    final decisions (every decisive trade the committee actually took is
+    in the base). Per-analyst views — and their agreement-only selection —
+    live in learning.CalibrationAdvisor and agent_performance (§7).
+    """
     records: list[dict] = []
     for row in journal.list_decisions(limit=2000):
         if float(row["created_at"]) >= float(as_of) or not row["has_outcome"]:

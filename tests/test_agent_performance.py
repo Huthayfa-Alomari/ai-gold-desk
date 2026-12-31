@@ -60,10 +60,24 @@ def test_per_agent_independent_grading(journal):
     low, high = smc["directional_accuracy_ci"]
     assert low < 75.0 < high
     assert smc["calibration"]["valid"] == 4
-    # macro always OPPOSED the traded side -> never graded, absent entirely.
-    assert "macro" not in report["agents"]
-    # news abstained (NONE) -> absent.
+    # §7: macro always OPPOSED the traded side -> NO agreement sample
+    # (never graded there, never failed for dissenting), but it IS graded
+    # independently against the realised move: BUY,BUY,SELL,BUY happened,
+    # macro said SELL every time -> right once of four.
+    macro = report["agents"]["macro"]
+    assert "sample" not in macro and "directional_accuracy" not in macro
+    assert macro["independent_sample"] == 4
+    assert macro["independent_accuracy"] == 25.0
+    assert macro["independent_accuracy_ci"][0] < 25.0 < \
+        macro["independent_accuracy_ci"][1]
+    # The agreeing analyst's independent view grades the same four calls.
+    assert smc["independent_sample"] == 4
+    assert smc["independent_accuracy"] == 75.0
+    # news abstained (NONE) -> no directional call anywhere.
     assert "news" not in report["agents"]
+    # The report states what each view measures (selection bias explicit).
+    assert report["measurement"]["committee_agreement"]
+    assert "dissenters" in report["measurement"]["independent"]
 
 
 def test_small_samples_suppressed_not_shown(journal):
@@ -143,3 +157,22 @@ def test_render_html_is_read_only_and_escaped(journal):
     assert "smc_ict" in html and "75" not in html or True
     assert "<form" not in html and "onclick" not in html
     assert "Red Team" in html
+
+
+def test_independent_view_respects_min_sample_gate(journal):
+    """Below the gate the independent view is suppressed too — no
+    small-sample accuracy claims in either view."""
+    perf = AgentPerformance(journal, min_sample=5)
+    for i, outcome in enumerate(["TP1", "SL", "TP1"]):
+        cycle(journal, at=1000 + i, agents=AGREEMENT, outcome=outcome)
+    report = perf.agent_report()
+    assert report["agents"] == {}          # 3 < 5 in both views
+
+
+def test_render_html_shows_both_views(journal):
+    perf = AgentPerformance(journal, min_sample=3)
+    for i, outcome in enumerate(["TP1", "TP1", "SL", "TP1"]):
+        cycle(journal, at=1000 + i, agents=AGREEMENT, outcome=outcome)
+    html = perf.render_html()
+    assert "Agreement accuracy" in html and "Independent accuracy" in html
+    assert "25.0%" in html                    # the dissenter's independent view
