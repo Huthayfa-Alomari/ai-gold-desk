@@ -22,10 +22,10 @@ def item(title="Fed raises rates 25bp in June 2026", summary="The FOMC raised "
          url="https://www.federalreserve.gov/press/x.htm", source="fed"):
     return SimpleNamespace(title=title, summary=summary, url=url,
                            published_at="2026-06-18T00:00:00+00:00",
-                           source_name=source)
+                           source=source)
 
 
-# ── classification (A/B/C contract) ─────────────────────────────────
+# ── classification (A/B/C contract) ───────────────────────────────────
 
 def test_official_numeric_dated_fact_is_kind_a():
     kind = classify("CPI rose 3.1% in May 2026", "Consumer prices increased 3.1%",
