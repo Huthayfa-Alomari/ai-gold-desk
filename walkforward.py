@@ -20,13 +20,38 @@ control) over the trade TIMELINE:
 
 Folds are time-segmented, never trade-count-segmented, so windows are
 reproducible from the timeline alone.
+
+PR #8 §6 — methodology audit (known limitations, stated deliberately):
+
+1. This is walk-forward ANALYSIS of a FIXED rule, not walk-forward
+   OPTIMIZATION: parameters are never re-fit inside the loop, so these
+   folds measure stability of one frozen rule, not selection skill.
+2. Trades are the unit of analysis. Overlapping holding periods within a
+   window can correlate outcomes; the purge removes train/test overlap but
+   not intra-window overlap.
+3. Each fold's test trades are a SMALL sample by construction (gated by
+   min_fold_trades); pooled OOS metrics (`pooled_oos`) exist precisely
+   because per-fold numbers understate the pooled sample.
+4. Embargo hours are a heuristic information-cooling gap, not a proof of
+   independence; regime persistence across the boundary can still leak
+   context.
+5. Every statistic is in R units of COMPLETED trades; no capital,
+   compounding or capacity assumption is implied anywhere here.
+
+Per-fold and pooled metrics come from risk_metrics (profit factor with the
+``undefined_no_gross_loss`` sentinel, R drawdown with duration/recovery,
+expectancy suite with CIs) so every number ships with its trade count.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 
 import pandas as pd
+
+from risk_metrics import (expectancy_suite, max_drawdown_r, wilson_ci)
+
+# wilson_ci is re-exported here for existing importers (performance,
+# quant_validation) — one implementation, in the risk_metrics leaf.
 
 MIN_FOLD_TRADES = 20
 DEFAULT_TRAIN_FRACTION = 0.7
@@ -43,17 +68,6 @@ class FoldResult:
     train_expectancy_r: float | None
     test_expectancy_r: float | None
     sufficient: bool
-
-
-def wilson_ci(wins: int, n: int, z: float = 1.96) -> tuple[float, float] | None:
-    """Wilson score interval for a win-rate proportion."""
-    if n <= 0 or wins < 0 or wins > n:
-        return None
-    p = wins / n
-    denom = 1 + z * z / n
-    centre = (p + z * z / (2 * n)) / denom
-    margin = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
-    return (max(0.0, centre - margin), min(1.0, centre + margin))
 
 
 def chronological_split(trades: pd.DataFrame, train_fraction: float = DEFAULT_TRAIN_FRACTION):
@@ -163,6 +177,12 @@ class PurgedFold:
     test_expectancy_r: float | None
     regime_breakdown: dict = field(default_factory=dict)   # test window, by regime
     sufficient: bool = False
+    # PR #8 §6 — per-fold metric suites on COMPLETED trades only, each
+    # carrying its own trade count (profit factor with the
+    # undefined_no_gross_loss sentinel, R drawdown with duration/recovery,
+    # expectancy suite with CIs).
+    train_metrics: dict = field(default_factory=dict)
+    test_metrics: dict = field(default_factory=dict)
 
 
 def purged_walk_forward(
@@ -235,8 +255,51 @@ def purged_walk_forward(
             regime_breakdown=_regime_breakdown(test_kept, regime_col),
             sufficient=len(train_kept) >= min_fold_trades
             and len(test_kept) >= min_fold_trades,
+            train_metrics=_metrics_suite(train_kept),
+            test_metrics=_metrics_suite(test_kept),
         ))
     return results
+
+
+def _metrics_suite(part: pd.DataFrame) -> dict:
+    """Expectancy suite + R drawdown for one window's COMPLETED trades."""
+    realized = part[part.r.notna()] if "r" in part.columns else part
+    if len(realized) == 0:
+        return {"trades": 0}
+    r = realized.r.to_numpy(dtype=float)
+    return {"trades": int(len(r)),
+            "expectancy": expectancy_suite(r),
+            "max_drawdown": max_drawdown_r(r)}
+
+
+def pooled_oos(trades: pd.DataFrame, folds: list[PurgedFold], *,
+               embargo_hours: float = DEFAULT_EMBARGO_HOURS) -> dict:
+    """Pooled out-of-sample metrics across all folds (PR #8 §6).
+
+    Test segments tile the OOS span disjointly, so pooling their kept
+    trades is legitimate and gives the honest sample size per-fold windows
+    cannot (each fold alone is small by construction). Per-fold numbers
+    remain in the fold rows; this is the aggregate view with profit
+    factor, R drawdown (with duration/recovery) and the expectancy suite —
+    each with its trade count.
+    """
+    if trades is None or trades.empty or not folds:
+        return {"trades": 0, "folds": 0}
+    ordered = trades.sort_values("opened")
+    embargo = embargo_hours * 3600.0
+    keep = pd.Series(False, index=ordered.index)
+    for f in folds:
+        in_segment = (ordered.opened >= f.test_start) & (ordered.opened < f.test_end)
+        after_embargo = ordered.opened >= f.test_start + embargo
+        keep |= in_segment & after_embargo
+    pooled = ordered[keep]
+    realized = pooled[pooled.r.notna()] if "r" in pooled.columns else pooled
+    if len(realized) == 0:
+        return {"trades": 0, "folds": len(folds)}
+    r = realized.r.to_numpy(dtype=float)
+    return {"trades": int(len(r)), "folds": len(folds),
+            "expectancy": expectancy_suite(r),
+            "max_drawdown": max_drawdown_r(r)}
 
 
 def _regime_breakdown(test: pd.DataFrame, regime_col: str) -> dict:

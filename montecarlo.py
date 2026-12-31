@@ -2,8 +2,22 @@
 
 Bootstraps the realized trade list (R multiples), optionally perturbing costs,
 to estimate the distribution of outcomes: net R percentiles, drawdown
-distribution, risk of ruin, losing-streak stress. Every result carries the
-seed, so any figure can be reproduced deterministically.
+distribution, drawdown-threshold probability, losing-streak stress, and —
+only under an EXPLICIT account model — true risk of ruin. Every result
+carries the simulation count and seed, so any figure can be reproduced
+deterministically.
+
+PR #8 §6 — drawdown-threshold probability is NOT risk of ruin:
+
+- ``p_drawdown_threshold``: share of simulations whose MAX ADDITIVE-R
+  drawdown crossed ``drawdown_threshold_r`` (default 10R). At a 1%-per-
+  trade risk budget that is roughly a 10% account drawdown — a serious
+  drawdown, not a wiped-out account. It must never be labelled "ruin".
+- ``risk_of_ruin``: share of simulations where a COMPOUNDED fractional-
+  risk equity curve (equity *= 1 + r * risk_fraction_per_trade) fell to
+  ``ruin_equity_fraction`` of its starting value. This is None unless the
+  caller supplies ``ruin_model`` — R-unit resampling alone cannot define
+  ruin, and this module refuses to invent capital assumptions.
 
 Phase 4 adds:
 
@@ -11,22 +25,31 @@ Phase 4 adds:
   blocks of consecutive trades instead of single trades, preserving the
   short-range dependence that real trade sequences have (regimes cluster
   wins and losses). The iid bootstrap in `simulate()` systematically
-  UNDERSTATES drawdown and ruin risk for clustered sequences.
+  UNDERSTATES drawdown for clustered sequences.
 - STRESS SCENARIOS in R units: extra spread cost, entry slippage, entry
   delay (winners capture less), and volatility expansion (losers exceed
   their intended 1R, winners fall short). Presets are documented starting
   points — recalibrate to your broker's fills before believing them.
+
+Simulation defaults are unified and always reported: DEFAULT_SIMULATIONS
+(fast iid) and DEFAULT_BLOCK_SIMULATIONS (canonical block bootstrap, the
+master prompt's 10k default) are the only knobs, and every result embeds
+the actual ``simulations`` count and ``seed`` it used.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 
-DEFAULT_SIMULATIONS = 2000
-DEFAULT_BLOCK_SIMULATIONS = 10_000      # master prompt: 10k default
-RISK_OF_RUIN_DD_R = 10.0  # drawdown in R units treated as ruin for a 1%-risk account
+DEFAULT_SIMULATIONS = 2_000            # fast iid bootstrap (simulate())
+DEFAULT_BLOCK_SIMULATIONS = 10_000     # canonical block bootstrap (master prompt)
+# A 10R additive drawdown at 1% risk per trade ≈ a ~10% account drawdown.
+# This is a REPORTING THRESHOLD for the drawdown distribution — NOT ruin
+# (see the module docstring and risk_of_ruin).
+DRAWDOWN_THRESHOLD_R = 10.0
+RISK_OF_RUIN_DD_R = DRAWDOWN_THRESHOLD_R   # deprecated alias for the old name
 
 
 @dataclass(frozen=True)
@@ -38,14 +61,36 @@ class MonteCarloResult:
     net_r_p95: float
     max_dd_r_p50: float
     max_dd_r_p95: float
-    risk_of_ruin: float
     worst_losing_streak: int
     randomized_costs: bool
+    # P(max additive-R drawdown >= drawdown_threshold_r). A threshold
+    # crossing probability — NOT ruin (PR #8 §6). None when insufficient
+    # data meant nothing was estimated.
+    p_drawdown_threshold: float | None = 0.0
+    drawdown_threshold_r: float = DRAWDOWN_THRESHOLD_R
+    # True ruin probability under an explicit account model; None when no
+    # model was supplied (R-unit resampling cannot define ruin).
+    risk_of_ruin: float | None = None
+    ruin_model: dict | None = field(default=None)
     insufficient_data: bool = False
 
 
 def _equity_path(r_values: np.ndarray) -> np.ndarray:
     return np.cumsum(r_values)
+
+
+def _ruined(sample: np.ndarray, model: dict) -> bool:
+    """Compounded fractional-risk equity ever falls to the ruin fraction.
+
+    equity multiplier per trade = 1 + r * risk_fraction_per_trade; ruin is
+    declared the moment cumulative equity <= ruin_equity_fraction of the
+    starting equity. The assumptions are the caller's and are reported
+    verbatim in ``ruin_model``.
+    """
+    fraction = float(model["risk_fraction_per_trade"])
+    floor = float(model["ruin_equity_fraction"])
+    equity = np.cumprod(1.0 + np.asarray(sample, dtype=float) * fraction)
+    return bool((equity <= floor).any())
 
 
 def _longest_loss_streak(sample: np.ndarray) -> int:
@@ -66,11 +111,14 @@ def _max_drawdown(path: np.ndarray) -> float:
 
 def simulate(trades: pd.DataFrame, *, simulations: int = DEFAULT_SIMULATIONS,
              seed: int = 7, cost_jitter: float = 0.0,
-             ruin_dd_r: float = RISK_OF_RUIN_DD_R) -> MonteCarloResult:
+             drawdown_threshold_r: float = DRAWDOWN_THRESHOLD_R,
+             ruin_model: dict | None = None) -> MonteCarloResult:
     """Bootstrap the realized R sequence; optionally jitter costs per resample.
 
     cost_jitter is a fraction (e.g. 0.2 = +/-20% random cost noise) applied as
     multiplicative noise on each resampled trade's R when randomized costs are on.
+    ``ruin_model`` (optional): {"risk_fraction_per_trade": float,
+    "ruin_equity_fraction": float} — the only way risk_of_ruin is computed.
     """
     if simulations < 100:
         raise ValueError("at least 100 simulations are required for stable percentiles")
@@ -79,12 +127,17 @@ def simulate(trades: pd.DataFrame, *, simulations: int = DEFAULT_SIMULATIONS,
     if len(r_values) < 10:
         return MonteCarloResult(simulations=simulations, seed=seed, net_r_p05=0.0,
                                 net_r_p50=0.0, net_r_p95=0.0, max_dd_r_p50=0.0,
-                                max_dd_r_p95=0.0, risk_of_ruin=0.0,
-                                worst_losing_streak=0, randomized_costs=cost_jitter > 0,
+                                max_dd_r_p95=0.0, worst_losing_streak=0,
+                                randomized_costs=cost_jitter > 0,
+                                p_drawdown_threshold=None,
+                                drawdown_threshold_r=drawdown_threshold_r,
+                                risk_of_ruin=None,
                                 insufficient_data=True)
 
     rng = np.random.default_rng(seed)
-    nets, drawdowns, streaks, ruins = [], [], [], 0
+    nets, drawdowns, streaks = [], [], []
+    threshold_hits = 0
+    ruins = 0
     for _ in range(simulations):
         sample = rng.choice(r_values, size=len(r_values), replace=True)
         if cost_jitter > 0:
@@ -94,14 +147,10 @@ def simulate(trades: pd.DataFrame, *, simulations: int = DEFAULT_SIMULATIONS,
         path = _equity_path(sample)
         nets.append(float(path[-1]) if len(path) else 0.0)
         drawdowns.append(_max_drawdown(path))
-        losses = sample <= 0
-        streak = 0
-        best = 0
-        for is_loss in losses:
-            streak = streak + 1 if is_loss else 0
-            best = max(best, streak)
-        streaks.append(best)
-        if drawdowns[-1] >= ruin_dd_r:
+        streaks.append(_longest_loss_streak(sample))
+        if drawdowns[-1] >= drawdown_threshold_r:
+            threshold_hits += 1
+        if ruin_model is not None and _ruined(sample, ruin_model):
             ruins += 1
 
     net = np.array(nets)
@@ -114,9 +163,13 @@ def simulate(trades: pd.DataFrame, *, simulations: int = DEFAULT_SIMULATIONS,
         net_r_p95=round(float(np.percentile(net, 95)), 2),
         max_dd_r_p50=round(float(np.percentile(dd, 50)), 2),
         max_dd_r_p95=round(float(np.percentile(dd, 95)), 2),
-        risk_of_ruin=round(ruins / simulations, 4),
         worst_losing_streak=int(max(streaks)),
         randomized_costs=cost_jitter > 0,
+        p_drawdown_threshold=round(threshold_hits / simulations, 4),
+        drawdown_threshold_r=drawdown_threshold_r,
+        risk_of_ruin=(round(ruins / simulations, 4)
+                      if ruin_model is not None else None),
+        ruin_model=dict(ruin_model) if ruin_model is not None else None,
     )
 
 
@@ -140,7 +193,7 @@ def scenario_analysis(trades: pd.DataFrame, *, skip_first_n: int = 10) -> dict:
             "worst_n_r_values": [round(float(x), 2) for x in worst_tail]}
 
 
-# ── Phase 4: stress scenarios in R units ──────────────────────────
+# ── Phase 4: stress scenarios in R units ──────────────────────────────
 
 @dataclass(frozen=True)
 class StressScenario:
@@ -213,12 +266,15 @@ def block_bootstrap(trades: pd.DataFrame, *,
                     simulations: int = DEFAULT_BLOCK_SIMULATIONS,
                     block_length: int | None = None, seed: int = 11,
                     stress: str | StressScenario | None = None,
-                    ruin_dd_r: float = RISK_OF_RUIN_DD_R) -> MonteCarloResult:
+                    drawdown_threshold_r: float = DRAWDOWN_THRESHOLD_R,
+                    ruin_model: dict | None = None) -> MonteCarloResult:
     """Block-bootstrap the R sequence under an optional stress scenario.
 
     Blocks of consecutive trades (default ceil(sqrt(n))) keep the clustered
     win/loss structure regimes produce; the iid bootstrap understates
     drawdown for such sequences. Reproducible from (seed, block_length).
+    ``ruin_model`` (optional): {"risk_fraction_per_trade": float,
+    "ruin_equity_fraction": float} — the only way risk_of_ruin is computed.
     """
     if simulations < 100:
         raise ValueError("at least 100 simulations are required for stable percentiles")
@@ -227,8 +283,11 @@ def block_bootstrap(trades: pd.DataFrame, *,
     if len(r_values) < 10:
         return MonteCarloResult(simulations=simulations, seed=seed, net_r_p05=0.0,
                                 net_r_p50=0.0, net_r_p95=0.0, max_dd_r_p50=0.0,
-                                max_dd_r_p95=0.0, risk_of_ruin=0.0,
-                                worst_losing_streak=0, randomized_costs=False,
+                                max_dd_r_p95=0.0, worst_losing_streak=0,
+                                randomized_costs=False,
+                                p_drawdown_threshold=None,
+                                drawdown_threshold_r=drawdown_threshold_r,
+                                risk_of_ruin=None,
                                 insufficient_data=True)
 
     if isinstance(stress, str):
@@ -242,6 +301,7 @@ def block_bootstrap(trades: pd.DataFrame, *,
 
     rng = np.random.default_rng(seed)
     nets, drawdowns, streaks = [], [], []
+    threshold_hits = 0
     ruins = 0
     for _ in range(simulations):
         sample = _block_sample(rng, r_values, block_length)
@@ -251,7 +311,9 @@ def block_bootstrap(trades: pd.DataFrame, *,
         nets.append(float(path[-1]))
         drawdowns.append(_max_drawdown(path))
         streaks.append(_longest_loss_streak(sample))
-        if drawdowns[-1] >= ruin_dd_r:
+        if drawdowns[-1] >= drawdown_threshold_r:
+            threshold_hits += 1
+        if ruin_model is not None and _ruined(sample, ruin_model):
             ruins += 1
 
     net, dd = np.array(nets), np.array(drawdowns)
@@ -262,16 +324,25 @@ def block_bootstrap(trades: pd.DataFrame, *,
         net_r_p95=round(float(np.percentile(net, 95)), 2),
         max_dd_r_p50=round(float(np.percentile(dd, 50)), 2),
         max_dd_r_p95=round(float(np.percentile(dd, 95)), 2),
-        risk_of_ruin=round(ruins / simulations, 4),
         worst_losing_streak=int(max(streaks)),
         randomized_costs=stress is not None,
+        p_drawdown_threshold=round(threshold_hits / simulations, 4),
+        drawdown_threshold_r=drawdown_threshold_r,
+        risk_of_ruin=(round(ruins / simulations, 4)
+                      if ruin_model is not None else None),
+        ruin_model=dict(ruin_model) if ruin_model is not None else None,
     )
 
 
-def stress_table(trades: pd.DataFrame, *, simulations: int = 2000,
-                 seed: int = 11) -> dict:
+def stress_table(trades: pd.DataFrame, *,
+                 simulations: int = DEFAULT_BLOCK_SIMULATIONS,
+                 seed: int = 11,
+                 drawdown_threshold_r: float = DRAWDOWN_THRESHOLD_R,
+                 ruin_model: dict | None = None) -> dict:
     """One compact result per preset scenario, same seed across rows so the
     columns are directly comparable (base row = the unstressed reference)."""
     return {name: block_bootstrap(trades, simulations=simulations, seed=seed,
-                                  stress=name).__dict__
+                                  stress=name,
+                                  drawdown_threshold_r=drawdown_threshold_r,
+                                  ruin_model=ruin_model).__dict__
             for name in STRESS_PRESETS}
