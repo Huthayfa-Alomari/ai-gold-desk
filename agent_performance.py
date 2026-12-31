@@ -3,33 +3,46 @@
 Evaluates every analyst INDEPENDENTLY from the Decision Journal — never
 as one aggregated committee unit — plus the Red Team on its own terms.
 
+TWO SEPARATE MEASUREMENTS (PR #8 §7 — selection bias made explicit):
+
+1. COMMITTEE-AGREEMENT performance (the ``directional_accuracy`` fields):
+   an analyst is graded on a trade ONLY when its first-round direction
+   MATCHED the traded side. This answers "when this analyst endorsed the
+   trade we actually took, how did it end?" — it measures endorsement
+   quality on taken trades, NOT independent forecasting skill. Analysts
+   who opposed a trade are simply NOT GRADED on it here (never failed for
+   dissenting); their agreement sample only grows on trades they endorsed.
+
+2. INDEPENDENT directional accuracy (``independent_*`` fields): every
+   decisive decision grades EVERY analyst's first-round direction against
+   the realised outcome direction — TP1 means the market moved with the
+   traded side, SL means it moved against, so both agreeing and dissenting
+   analysts are graded by what the market did, not by the committee's
+   choice. Abstentions (NONE) carry no directional call and are skipped.
+   This view is approximate for dissenters (the outcome timing/levels
+   belong to the traded plan, not theirs) and is labelled as such.
+
 Grading model (documented, conservative):
 - Only decisive outcomes (TP1 / SL) grade a call.
-- An analyst is graded on a trade only when its first-round direction
-  MATCHED the traded side; opposing or abstaining analysts are skipped
-  (they did not commit to the traded hypothesis).
-- Directional accuracy: matched-direction calls that finished TP1.
 - Calibration: stated confidence vs realised accuracy with the Brier
-  score (performance.calibration), bucket-level sample gates.
-- Precision = TP1 share of correct-direction calls; recall covers the
-  trades where the analyst agreed (a full per-agent confusion matrix is
-  not meaningful without an agreed negative class, so false-positive and
-  false-negative rates are reported over the analyst's own calls).
+  score (performance.calibration), bucket-level sample gates — computed on
+  the committee-agreement sample (confidence is only meaningful for calls
+  the analyst committed to the traded side on).
 
 Red Team (independent): veto precision (blocked setups that would have
 lost), veto false positives (blocked setups that would have won), missed
 losing setups (not blocked and lost).
 
-Every reported number carries its sample size; metrics below
-MIN_SAMPLE_FOR_METRICS are suppressed, never shown as precise
-percentages (§6: no misleading small-sample rankings).
+Every reported number carries its sample size and a Wilson interval;
+metrics below MIN_SAMPLE_FOR_METRICS are suppressed, never shown as
+precise percentages (§6: no misleading small-sample rankings).
 """
 from __future__ import annotations
 
 from typing import Any
 
 from performance import MIN_SAMPLE_FOR_METRICS, calibration
-from walkforward import wilson_ci
+from risk_metrics import wilson_ci
 
 
 def _pct(numerator: int, denominator: int) -> float | None:
@@ -68,7 +81,11 @@ class AgentPerformance:
         return rows
 
     def agent_calls(self, as_of: float | None = None) -> dict[str, list[dict]]:
-        """(confidence, correct) per analyst over matched decisive trades."""
+        """(confidence, correct) per analyst over matched decisive trades.
+
+        SELECTION: only trades whose traded side the analyst ENDORSED —
+        the committee-agreement view (see module docstring).
+        """
         calls: dict[str, list[dict]] = {}
         for record, won in self._completed(as_of):
             side = (record.get("signal") or {}).get("decision") \
@@ -89,6 +106,32 @@ class AgentPerformance:
                      "win": won})
         return calls
 
+    def independent_calls(self, as_of: float | None = None) -> dict[str, list[bool]]:
+        """Per-analyst directional correctness over ALL decisive decisions.
+
+        The market, not the committee, grades the call: TP1 means the
+        traded side's direction was right, SL means the opposite was
+        right. Dissenters are graded here (fairly — against the realised
+        move); abstentions are skipped. Approximate for dissenters because
+        the outcome's timing and levels belong to the traded plan.
+        """
+        calls: dict[str, list[bool]] = {}
+        for record, won in self._completed(as_of):
+            side = (record.get("signal") or {}).get("decision") \
+                or (record.get("committee", {}).get("final_decision") or {}) \
+                .get("decision")
+            if side not in {"BUY", "SELL"}:
+                continue
+            opposite = "SELL" if side == "BUY" else "BUY"
+            realised = side if won else opposite
+            for role, first in (record.get("committee", {}).get("initial")
+                                or {}).items():
+                direction = (first or {}).get("direction")
+                if direction not in {"BUY", "SELL"}:
+                    continue                   # abstentions carry no call
+                calls.setdefault(str(role), []).append(direction == realised)
+        return calls
+
     def red_team_records(self, as_of: float | None = None) -> list[dict]:
         """(blocked, would_have_lost) pairs for veto quality."""
         records = []
@@ -101,25 +144,55 @@ class AgentPerformance:
 
     # ── reports ───────────────────────────────────────────────────────
     def agent_report(self, as_of: float | None = None) -> dict[str, Any]:
-        """Per-analyst metrics; samples below the gate are suppressed."""
-        report: dict[str, Any] = {"min_sample": self.min_sample, "agents": {}}
-        for agent, calls in self.agent_calls(as_of).items():
-            n = len(calls)
-            if n < self.min_sample:
-                continue                       # no small-sample rankings
-            wins = sum(1 for c in calls if c["correct"])
-            entry = {
-                "sample": n,
-                "directional_accuracy": _pct(wins, n),
-                "directional_accuracy_ci": _ci(wins, n),
-                "calibration": calibration([
-                    {"agent": agent, "confidence": c["confidence"],
-                     "win": c["correct"]} for c in calls]),
-            }
-            by_session = self._by_dimension(calls, key=lambda c: c["session"])
-            if by_session:
-                entry["by_session"] = by_session
-            report["agents"][agent] = entry
+        """Per-analyst metrics; samples below the gate are suppressed.
+
+        Two labelled views per analyst (see module docstring): the
+        committee-agreement sample (``sample``/``directional_accuracy``*)
+        and the independent directional sample
+        (``independent_sample``/``independent_*``) which also grades
+        dissenters against the realised move.
+        """
+        agreement = self.agent_calls(as_of)
+        independent = self.independent_calls(as_of)
+        report: dict[str, Any] = {
+            "min_sample": self.min_sample,
+            "measurement": {
+                "committee_agreement":
+                    "graded only on trades whose traded side the analyst "
+                    "endorsed; dissenters are NOT graded (never failed) there",
+                "independent":
+                    "every decisive decision grades each analyst's direction "
+                    "against the realised move (TP1 = traded side right, SL = "
+                    "opposite right); approximate for dissenters because the "
+                    "outcome timing/levels belong to the traded plan",
+            },
+            "agents": {},
+        }
+        agents = set(agreement) | set(independent)
+        for agent in agents:
+            calls = agreement.get(agent, [])
+            entry: dict[str, Any] = {}
+            if len(calls) >= self.min_sample:
+                wins = sum(1 for c in calls if c["correct"])
+                entry = {
+                    "sample": len(calls),
+                    "directional_accuracy": _pct(wins, len(calls)),
+                    "directional_accuracy_ci": _ci(wins, len(calls)),
+                    "calibration": calibration([
+                        {"agent": agent, "confidence": c["confidence"],
+                         "win": c["correct"]} for c in calls]),
+                }
+                by_session = self._by_dimension(calls, key=lambda c: c["session"])
+                if by_session:
+                    entry["by_session"] = by_session
+            indep = independent.get(agent, [])
+            if len(indep) >= self.min_sample:
+                right = sum(1 for ok in indep if ok)
+                entry["independent_sample"] = len(indep)
+                entry["independent_accuracy"] = _pct(right, len(indep))
+                entry["independent_accuracy_ci"] = _ci(right, len(indep))
+            if entry:
+                report["agents"][agent] = entry
         return report
 
     def red_team_report(self, as_of: float | None = None) -> dict[str, Any]:
@@ -168,20 +241,29 @@ class AgentPerformance:
         red = self.red_team_report(as_of)
         rows = []
         for agent, entry in sorted(agents["agents"].items()):
-            acc = entry["directional_accuracy"]
-            ci = entry["directional_accuracy_ci"]
+            acc = entry.get("directional_accuracy")
+            ci = entry.get("directional_accuracy_ci")
+            indep = entry.get("independent_accuracy")
+            indep_ci = entry.get("independent_accuracy_ci")
             rows.append(
                 f"<tr><td>{html.escape(agent)}</td>"
-                f"<td>{entry['sample']}</td>"
+                f"<td>{entry.get('sample', '—')}</td>"
                 f"<td>{'—' if acc is None else f'{acc}%'}"
                 f"{' (' + str(ci[0]) + '–' + str(ci[1]) + ')' if ci else ''}</td>"
-                f"<td>{entry['calibration'].get('brier', '—')}</td></tr>")
+                f"<td>{'—' if indep is None else f'{indep}%'}"
+                f"{' (' + str(indep_ci[0]) + '–' + str(indep_ci[1]) + ')'
+                  if indep_ci else ''} "
+                f"({entry.get('independent_sample', '—')})</td>"
+                f"<td>{entry.get('calibration', {}).get('brier', '—')}</td></tr>")
         agent_table = ("<table border='1' cellpadding='4'><tr><th>Analyst</th>"
-                       "<th>Sample</th><th>Directional accuracy</th>"
+                       "<th>Agreement sample</th><th>Agreement accuracy</th>"
+                       "<th>Independent accuracy (n)</th>"
                        "<th>Brier</th></tr>" + "".join(rows) + "</table>")
         red_html = (f"Red Team: sample {red.get('sample', 0)}, veto precision "
                     f"{red.get('veto_precision', '—')}, false positives "
                     f"{red.get('veto_false_positive_rate', '—')}"
                     + (f" — {html.escape(red['note'])}" if "note" in red else ""))
         return f"<h3>Agent performance (min sample {agents['min_sample']})</h3>" \
-               f"{agent_table}<p>{red_html}</p>"
+               f"<p>Agreement accuracy grades only trades the analyst endorsed; " \
+               f"independent accuracy also grades dissenters against the " \
+               f"realised move.</p>{agent_table}<p>{red_html}</p>"
