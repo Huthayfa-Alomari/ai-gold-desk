@@ -199,7 +199,12 @@ def information_quality(research: dict, macro: dict,
         "regime_confidence": regime.get("confidence"),
         "calibration_reliable": bool(calibration_state.get("reliable")),
         "calibration_basis": calibration_state.get("basis"),
-        "similar_cases_count": similar.get("count") if similar else 0,
+        # Unified similar-cases contract (PR #8 §5): the win-rate-bearing
+        # count is DECISIVE neighbours only; neighbours_used and the
+        # sufficiency flag ride along for the audit record.
+        "similar_cases_count": (similar.get("decisive_cases") or 0) if similar else 0,
+        "similar_neighbors_used": (similar.get("neighbors_used") or 0) if similar else 0,
+        "similar_sample_sufficient": bool(similar.get("sample_sufficient")) if similar else False,
         "strategy_signals": len(research.get("strategy_signals") or []),
     }
 
@@ -250,7 +255,7 @@ def assess_uncertainty(hypotheses: list[Hypothesis], contradictions: list[dict],
     similar_count = information.get("similar_cases_count") or 0
     if 0 < similar_count < 5:
         add(W_WEAK_SIMILAR_CASES, "weak_similar_cases",
-            f"only {similar_count} similar historical cases")
+            f"only {similar_count} decisive similar historical cases")
 
     score = min(100, score)
     band = "low" if score < UNCERTAINTY_DOWNGRADE_THRESHOLD else \
