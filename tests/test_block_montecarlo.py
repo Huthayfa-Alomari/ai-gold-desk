@@ -58,17 +58,48 @@ def test_same_seed_reproduces_exactly():
     assert a == b
 
 
-def test_all_losers_guarantee_ruin():
+def test_all_losers_cross_the_drawdown_threshold():
+    """All-loss sequence: every simulation's max drawdown crosses the 10R
+    threshold — reported as p_drawdown_threshold, NOT as ruin (PR #8 §6)."""
     result = block_bootstrap(trades([-1.0] * 20), simulations=300, seed=1)
-    assert result.risk_of_ruin == 1.0
+    assert result.p_drawdown_threshold == 1.0
+    assert result.drawdown_threshold_r == 10.0
+    assert result.risk_of_ruin is None          # no account model supplied
+    assert result.ruin_model is None
     assert result.net_r_p95 == -20.0
     assert result.worst_losing_streak == 20
+
+
+def test_drawdown_threshold_probability_is_not_risk_of_ruin():
+    """§6 separation: a sequence that frequently crosses the 10R drawdown
+    threshold has NEAR-ZERO true ruin probability under a 1%-risk account
+    model — a 10R drawdown at 1% risk is ~10% of the account, not ruin.
+    The two numbers must both exist and must not be conflated."""
+    r = clustered_sequence(n_clusters=15, cluster_len=8)     # deep 20R runs
+    model = {"risk_fraction_per_trade": 0.01, "ruin_equity_fraction": 0.50}
+    result = block_bootstrap(trades(r), simulations=1000, seed=17,
+                             drawdown_threshold_r=10.0, ruin_model=model)
+    assert result.p_drawdown_threshold > 0.5         # threshold crossed often
+    assert result.risk_of_ruin is not None           # computed under the model
+    assert result.risk_of_ruin < result.p_drawdown_threshold
+    assert result.ruin_model == model                # assumptions reported verbatim
+
+
+def test_ruin_model_compounding_matches_hand_calculation():
+    """True ruin needs compounded equity to hit the ruin fraction: risking
+    10% per trade, five -1R losses in a row (0.9^5 = 0.59) do NOT ruin at
+    0.5, six do (0.9^6 = 0.53 -> 0.53 > 0.5? no -> use 0.55)."""
+    from montecarlo import _ruined
+    model = {"risk_fraction_per_trade": 0.10, "ruin_equity_fraction": 0.55}
+    assert _ruined(np.array([-1.0] * 6), model) is True    # 0.9^6 = 0.531 <= 0.55
+    assert _ruined(np.array([-1.0] * 5), model) is False   # 0.9^5 = 0.590 > 0.55
 
 
 def test_insufficient_data_fails_closed():
     result = block_bootstrap(trades([1.0, -1.0, 0.5]), simulations=300)
     assert result.insufficient_data is True
-    assert result.risk_of_ruin == 0.0
+    assert result.p_drawdown_threshold is None    # nothing estimated
+    assert result.risk_of_ruin is None
 
 
 def test_minimum_simulation_count_enforced():

@@ -121,7 +121,7 @@ def test_summary_aggregates_purges_and_embargoes():
                                   "insufficient": True}
 
 
-# ── fail-closed contracts ─────────────────────────────────────────
+# ── fail-closed contracts ─────────────────────────────────────────────
 
 def test_missing_required_columns_rejected():
     df = trades_df(30).drop(columns=["closed"])
@@ -152,3 +152,43 @@ def test_fold_result_is_immutable():
 def test_minimum_sample_gate_contract_unchanged():
     assert minimum_sample_gate(25)["status"] == "SUFFICIENT_DATA"
     assert minimum_sample_gate(19)["status"] == "INSUFFICIENT_DATA"
+
+
+# ── PR #8 §6: per-fold metric suites + pooled OOS ─────────────────────
+
+def test_folds_carry_metric_suites_with_trade_counts():
+    """Every fold reports its expectancy suite (PF with sentinel handling,
+    CIs) and R drawdown on COMPLETED trades — per fold AND per train side."""
+    folds = purged_walk_forward(trades_df(200), folds=3, min_fold_trades=5)
+    for f in folds:
+        assert f.test_metrics["trades"] == f.test_trades
+        assert f.train_metrics["trades"] == f.train_trades
+        assert f.test_metrics["expectancy"]["trades"] == f.test_trades
+        assert f.test_metrics["max_drawdown"]["trades"] == f.test_trades
+        # Fixture pays 1.5R per win and -1R per loss, so PF must equal
+        # 1.5 * (wins/losses) of THAT window — verified against the fold's
+        # own counts, whatever the window's phase.
+        pf = f.test_metrics["expectancy"]["profit_factor"]
+        assert pf["value"] == pytest.approx(
+            1.5 * pf["winning_trades"] / max(1, pf["losing_trades"]), abs=0.01)
+        assert "cumulative R" in f.test_metrics["max_drawdown"]["method"]
+
+
+def test_pooled_oos_matches_union_of_fold_test_trades():
+    """Pooled OOS aggregates exactly the kept test trades of every fold,
+    with the honest pooled sample size per-fold windows cannot show."""
+    from walkforward import pooled_oos
+    df = trades_df(200, win_every=2)
+    folds = purged_walk_forward(df, folds=3, embargo_hours=2, min_fold_trades=5)
+    pooled = pooled_oos(df, folds, embargo_hours=2)
+    assert pooled["trades"] == sum(f.test_trades for f in folds)
+    assert pooled["folds"] == 3
+    assert pooled["expectancy"]["trades"] == pooled["trades"]
+    assert pooled["max_drawdown"]["trades"] == pooled["trades"]
+    # Expectancy of the pooled window matches the same alternation.
+    assert pooled["expectancy"]["expectancy_r"] == pytest.approx(0.25, abs=0.05)
+
+
+def test_pooled_oos_empty_inputs_claim_nothing():
+    from walkforward import pooled_oos
+    assert pooled_oos(pd.DataFrame(), [], )["trades"] == 0
