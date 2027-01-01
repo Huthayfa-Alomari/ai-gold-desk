@@ -551,3 +551,14 @@ def test_incomplete_deep_history_never_grades_recent_disconnected_bars(journal):
     assert counters["still_open"] == 1
     assert counters["TP1"] == 0 and counters["graded"] == 0
     assert journal.get_decision(did)["outcome"] is None
+
+
+def test_old_signal_without_history_provider_stays_pending(journal):
+    did = commit_signal(journal, decision_ts=AS_OF)
+    # A TP in the recent fragment is not enough: an earlier, unseen M15 bar
+    # could have resolved the signal already.
+    recent = bars_from(AS_OF + 50 * 900, [(2000, 2012, 1999, 2011)])
+    counters = OutcomeTracker(journal).run({"XAUUSD": recent})
+    assert counters["still_open"] == 1
+    assert counters["TP1"] == 0 and counters["graded"] == 0
+    assert journal.get_decision(did)["outcome"] is None
