@@ -403,37 +403,42 @@ class OutcomeTracker:
             bars = bars_by_symbol.get(signal.symbol)
             if bars is None or bars.empty:
                 bars = None
-            if bars is not None and not bars.empty \
-                    and signal.grading_boundary < int(bars.time.min()) \
-                    and history_provider is not None:
-                # The window does not reach the decision instant: ask for
-                # deeper history (read-only). Provider failures leave the
-                # signal PENDING — never a guess.
-                step = _bar_step(bars)
-                span_bars = int((int(bars.time.max()) - signal.grading_boundary)
-                                // max(1, step)) + self.horizon_bars + 10
-                try:
-                    deeper = history_provider(signal.symbol, span_bars)
-                except Exception as exc:                 # noqa: BLE001
-                    logger.warning("history provider failed for %s: %s",
-                                   signal.symbol, exc)
-                    deeper = None
-                covered = (
-                    deeper is not None and not deeper.empty
-                    and "time" in deeper.columns
-                    and len(deeper) >= span_bars
-                    and int(deeper.time.min()) <= signal.grading_boundary
-                )
-                if not covered:
+            if (bars is not None and not bars.empty
+                    and signal.grading_boundary < int(bars.time.min())):
+                # A recent fragment cannot grade an old signal: an earlier
+                # unseen bar may already have hit TP/SL. Missing provider or
+                # incomplete history therefore leaves the signal PENDING.
+                if history_provider is None:
                     bars = None
                     logger.warning(
-                        "incomplete M15 history for %s decision %s "
-                        "(requested=%s, received=%s); leaving PENDING",
-                        signal.symbol, signal.decision_id, span_bars,
-                        0 if deeper is None else len(deeper))
+                        "no deep-history provider for old decision %s; leaving PENDING",
+                        signal.decision_id)
                 else:
-                    bars = pd.concat([bars, deeper]).drop_duplicates(
-                        subset="time").sort_values("time")
+                    step = _bar_step(bars)
+                    span_bars = int((int(bars.time.max()) - signal.grading_boundary)
+                                    // max(1, step)) + self.horizon_bars + 10
+                    try:
+                        deeper = history_provider(signal.symbol, span_bars)
+                    except Exception as exc:                 # noqa: BLE001
+                        logger.warning("history provider failed for %s: %s",
+                                       signal.symbol, exc)
+                        deeper = None
+                    covered = (
+                        deeper is not None and not deeper.empty
+                        and "time" in deeper.columns
+                        and len(deeper) >= span_bars
+                        and int(deeper.time.min()) <= signal.grading_boundary
+                    )
+                    if not covered:
+                        bars = None
+                        logger.warning(
+                            "incomplete M15 history for %s decision %s "
+                            "(requested=%s, received=%s); leaving PENDING",
+                            signal.symbol, signal.decision_id, span_bars,
+                            0 if deeper is None else len(deeper))
+                    else:
+                        bars = pd.concat([bars, deeper]).drop_duplicates(
+                            subset="time").sort_values("time")
             if bars is None or bars.empty:
                 counters["still_open"] += 1
                 continue
