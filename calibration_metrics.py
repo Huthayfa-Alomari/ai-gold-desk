@@ -117,23 +117,33 @@ def decision_records(journal, as_of: float) -> list[dict]:
     live in learning.CalibrationAdvisor and agent_performance (§7).
     """
     records: list[dict] = []
-    for row in journal.list_decisions(limit=2000):
-        if float(row["created_at"]) >= float(as_of) or not row["has_outcome"]:
-            continue
-        record = journal.get_decision(row["decision_id"]) or {}
-        outcome = (record.get("outcome") or {}).get("outcome")
-        if outcome not in {"TP1", "SL"}:
-            continue
-        final = (record.get("committee") or {}).get("final_decision") or {}
-        signal_decision = (record.get("signal") or {}).get("decision") \
-            or final.get("decision")
-        if signal_decision not in {"BUY", "SELL"}:
-            continue                       # WAIT decisions carry no record
-        confidence = final.get("confidence")
-        if not isinstance(confidence, (int, float)):
-            continue
-        records.append({"confidence": float(confidence),
-                        "win": outcome == "TP1"})
+    page_size, offset = 500, 0
+    while True:
+        # A decision is not evidence until its outcome was also known.
+        page = journal.completed_decisions(
+            as_of=float(as_of), limit=page_size, offset=offset)
+        for row in page:
+            if float(row["created_at"]) >= float(as_of):
+                continue
+            record = journal.get_decision(row["decision_id"]) or {}
+            if float(record.get("outcome_at") or float("inf")) >= float(as_of):
+                continue
+            outcome = (record.get("outcome") or {}).get("outcome")
+            if outcome not in {"TP1", "SL"}:
+                continue
+            final = (record.get("committee") or {}).get("final_decision") or {}
+            signal_decision = (record.get("signal") or {}).get("decision") \
+                or final.get("decision")
+            if signal_decision not in {"BUY", "SELL"}:
+                continue
+            confidence = final.get("confidence")
+            if not isinstance(confidence, (int, float)):
+                continue
+            records.append({"confidence": float(confidence),
+                            "win": outcome == "TP1"})
+        if len(page) < page_size:
+            break
+        offset += page_size
     return records
 
 
