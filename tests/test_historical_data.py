@@ -46,6 +46,14 @@ def test_explicit_wall_clock_mode_applies_offset(tmp_path):
     assert loaded.time.tolist() == [1_700_000_000, 1_700_000_060]
 
 
+def test_audit_prefers_normalized_time_over_raw_time():
+    frame = _frame([1_700_007_200, 1_700_007_260])
+    frame["time"] = [1_700_000_000, 1_700_000_060]
+    report = audit_frame(frame, "M1")
+    assert report["coverage"]["first_epoch"] == 1_700_000_000
+    assert report["coverage"]["last_epoch"] == 1_700_000_060
+
+
 def test_audit_reports_gap_and_zero_spread():
     frame = _frame([1_700_000_000, 1_700_000_060, 1_700_000_180], [0, 15, 30])
     report = audit_frame(frame, "M1", expected_bars=3, symbol_point=0.01)
