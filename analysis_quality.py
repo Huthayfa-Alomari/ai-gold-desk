@@ -27,24 +27,26 @@ MIN_GROUP_SAMPLE = 5              # below this a pattern says nothing
 DEFAULT_STALE_DAYS = 7            # unresolved directional decision age
 
 
-def _completed(journal, page_size: int = 500) -> list[dict]:
-    """All decisions with graded outcomes, newest first, full records.
+def _completed(journal, limit: int | None = None,
+               page_size: int = 500) -> list[dict]:
+    """Completed decisions, paged without silent caps.
 
-    Page through the journal instead of silently truncating analysis at
-    the most recent 2,000 decisions.
+    An optional caller-requested limit is honored; by default every
+    completed record is included.
     """
     out = []
     offset = 0
-    while True:
-        page = journal.list_decisions(limit=page_size, offset=offset)
+    while limit is None or offset < int(limit):
+        take = page_size if limit is None else min(page_size, int(limit) - offset)
+        page = journal.list_decisions(limit=take, offset=offset)
         for row in page:
             if not row["has_outcome"]:
                 continue
             record = journal.get_decision(row["decision_id"]) or {}
             out.append(record)
-        if len(page) < page_size:
+        if len(page) < take:
             break
-        offset += page_size
+        offset += take
     return out
 
 
@@ -355,7 +357,7 @@ def analysis_quality_report(journal, now_ts: float) -> dict:
 
 # ── feed for §20.G method comparison ──────────────────────────────────
 
-def decisions_as_trades(journal, *, limit: int = 2000) -> "Any":
+def decisions_as_trades(journal, *, limit: int | None = None) -> "Any":
     """Completed decisive decisions as a walk-forward-ready DataFrame with
     opened/closed/r columns (r = +1 TP1 / -1 SL in R units)."""
     import pandas as pd
