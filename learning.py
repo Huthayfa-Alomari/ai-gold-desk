@@ -6,13 +6,26 @@ but realised 55% at n=41"), filtered to records that existed BEFORE the
 decision being advised (no future information), with minimum-sample gates.
 The committee is told the evidence; it is never forced to obey it.
 
+SELECTION BIAS, stated plainly (PR #8 §7): an analyst is graded ONLY on
+trades whose traded side they ENDORSED (first-round direction matched the
+traded side) — this is COMMITTEE-AGREEMENT calibration, not independent
+forecasting skill. Opposing analysts are NOT graded on trades they
+opposed (never failed for dissenting); they simply accumulate no evidence
+there. The independent per-direction view (dissenters graded against the
+realised move) lives in agent_performance.independent_calls.
+
 Level 3 — SimilarCaseMemory: retrieval-based historical market memory.
 Every journal decision carries a `features` snapshot (Phase 2); recall()
 finds the k most similar past cases — comparing only numeric feature
 leaves on a versioned key schema — and reports their realised outcomes
-with sample sizes. Temporal leakage protection: cases dated at/after the
-query instant are invisible. Fewer than min_cases comparable cases →
-None (no fabricated analogues).
+under ONE unified contract (PR #8 §5): ``comparable_cases``,
+``neighbors_used``, ``decisive_cases``, ``tp1_count``, ``sl_count``,
+``win_rate`` (a FRACTION in [0, 1], ``win_rate_unit`` =
+"fraction_0_to_1") and ``sample_sufficient``. ``win_rate`` is computed
+on DECISIVE outcomes (TP1/SL) only — OPEN/AMBIGUOUS/EXPIRED/
+LIMIT_NOT_FILLED never enter the denominator. Temporal leakage
+protection: cases dated at/after the query instant are invisible.
+Fewer than min_cases comparable cases → None (no fabricated analogues).
 
 Level 4 (fine-tuning) is deliberately NOT implemented (§8: defer until
 Levels 2-3 prove stable out-of-sample gains).
@@ -37,6 +50,7 @@ CALIBRATION_SCHEMA_VERSION = 1
 MEMORY_SCHEMA_VERSION = 1
 DEFAULT_K = 5
 DEFAULT_MIN_CASES = 8
+DEFAULT_MIN_DECISIVE = 5              # decisive neighbours needed for win_rate
 
 
 def _numeric_leaves(value: Any, prefix: str = "") -> dict[str, float]:
@@ -74,32 +88,44 @@ class CalibrationAdvisor:
     def agent_records(self, as_of: float) -> dict[str, list[dict[str, Any]]]:
         """(agent, confidence, win) triples from decisions that completed
         BEFORE as_of — the advisor can never see the future of the decision
-        it is advising."""
+        it is advising.
+
+        SELECTION: only analysts whose direction matched the traded side
+        are graded (committee-agreement view); dissenters are not graded
+        on trades they opposed.
+        """
         per_agent: dict[str, list[dict[str, Any]]] = {}
-        for row in self.journal.list_decisions(limit=1000):
-            if float(row["created_at"]) >= float(as_of) or not row["has_outcome"]:
-                continue
-            record = self.journal.get_decision(row["decision_id"]) or {}
-            outcome = (record.get("outcome") or {}).get("outcome")
-            if outcome not in {"TP1", "SL"}:
-                continue                       # only decisive outcomes grade a call
-            win = outcome == "TP1"
-            committee = record.get("committee") or {}
-            for role, first in (committee.get("initial") or {}).items():
-                direction = first.get("direction")
-                if direction not in {"BUY", "SELL"}:
-                    continue                   # abstentions carry no calibration data
-                confidence = first.get("confidence")
-                if not isinstance(confidence, (int, float)):
+        page_size, offset = 500, 0
+        while True:
+            page = self.journal.completed_decisions(
+                as_of=float(as_of), limit=page_size, offset=offset)
+            for row in page:
+                if float(row["created_at"]) >= float(as_of):
                     continue
-                # An analyst whose direction matched the traded side is graded
-                # on that trade; opposing analysts are not graded on it.
-                side = (record.get("signal") or {}).get("decision") or \
-                    (record.get("committee", {}).get("final_decision") or {}).get("decision")
-                if side in {"BUY", "SELL"} and direction != side:
+                record = self.journal.get_decision(row["decision_id"]) or {}
+                if float(record.get("outcome_at") or float("inf")) >= float(as_of):
                     continue
-                per_agent.setdefault(str(role), []).append(
-                    {"confidence": float(confidence), "win": win})
+                outcome = (record.get("outcome") or {}).get("outcome")
+                if outcome not in {"TP1", "SL"}:
+                    continue
+                win = outcome == "TP1"
+                committee = record.get("committee") or {}
+                for role, first in (committee.get("initial") or {}).items():
+                    direction = (first or {}).get("direction")
+                    if direction not in {"BUY", "SELL"}:
+                        continue
+                    confidence = first.get("confidence")
+                    if not isinstance(confidence, (int, float)):
+                        continue
+                    side = (record.get("signal") or {}).get("decision") or \
+                        (record.get("committee", {}).get("final_decision") or {}).get("decision")
+                    if side in {"BUY", "SELL"} and direction != side:
+                        continue
+                    per_agent.setdefault(str(role), []).append(
+                        {"confidence": float(confidence), "win": win})
+            if len(page) < page_size:
+                break
+            offset += page_size
         return per_agent
 
     def evidence(self, as_of: float) -> dict[str, Any]:
@@ -111,6 +137,13 @@ class CalibrationAdvisor:
             "as_of": float(as_of),
             "min_sample": self.min_sample,
             "agents": {},
+            # §7: what this evidence measures — and what it does not.
+            "measurement": {
+                "view": "committee_agreement",
+                "note": "each analyst is graded only on trades whose traded "
+                        "side they endorsed; opposing analysts are not graded "
+                        "on trades they opposed (not failed for dissenting)",
+            },
         }
         for agent, records in self.agent_records(as_of).items():
             report = calibration(records)
@@ -122,8 +155,9 @@ class CalibrationAdvisor:
             payload["agents"][agent] = {
                 "brier": report.get("brier"),
                 "buckets": buckets,
-                "note": "historical realised accuracy vs stated confidence; "
-                        "use it to calibrate your confidence, not to copy trades",
+                "note": "historical realised accuracy vs stated confidence "
+                        "on endorsed trades; use it to calibrate your "
+                        "confidence, not to copy trades",
             }
         return payload
 
@@ -131,28 +165,46 @@ class CalibrationAdvisor:
 class SimilarCaseMemory:
     """Level 3: retrieval of the most similar past committee cases."""
 
-    def __init__(self, journal, k: int = DEFAULT_K, min_cases: int = DEFAULT_MIN_CASES):
+    # Resolved outcome kinds eligible as comparable neighbours. AMBIGUOUS /
+    # EXPIRED / LIMIT_NOT_FILLED are comparable (same schema, resolved) but
+    # NON-decisive: they never enter the win_rate denominator.
+    COMPARABLE_OUTCOMES = frozenset(
+        {"TP1", "SL", "AMBIGUOUS", "EXPIRED", "LIMIT_NOT_FILLED"})
+    DECISIVE_OUTCOMES = frozenset({"TP1", "SL"})
+
+    def __init__(self, journal, k: int = DEFAULT_K, min_cases: int = DEFAULT_MIN_CASES,
+                 min_decisive: int = DEFAULT_MIN_DECISIVE):
         self.journal = journal
         self.k = max(1, int(k))
         self.min_cases = max(1, int(min_cases))
+        self.min_decisive = max(1, int(min_decisive))
 
     def _load_cases(self, as_of: float, schema: str) -> list[Case]:
         cases: list[Case] = []
-        for row in self.journal.list_decisions(limit=2000):
-            if float(row["created_at"]) >= float(as_of) or not row["has_outcome"]:
-                continue                       # temporal leakage protection
-            record = self.journal.get_decision(row["decision_id"]) or {}
-            features = (record.get("snapshots") or {}).get("features")
-            if not isinstance(features, dict):
-                continue
-            leaves = _numeric_leaves(features)
-            if not leaves or feature_schema_hash(leaves) != schema:
-                continue                       # only same-schema cases compare
-            outcome = (record.get("outcome") or {}).get("outcome")
-            if outcome not in {"TP1", "SL", "OPEN", "AMBIGUOUS"}:
-                continue
-            cases.append(Case(row["decision_id"], float(row["created_at"]),
-                              leaves, str(outcome)))
+        page_size, offset = 500, 0
+        while True:
+            page = self.journal.completed_decisions(
+                as_of=float(as_of), limit=page_size, offset=offset)
+            for row in page:
+                if float(row["created_at"]) >= float(as_of):
+                    continue
+                record = self.journal.get_decision(row["decision_id"]) or {}
+                if float(record.get("outcome_at") or float("inf")) >= float(as_of):
+                    continue
+                features = (record.get("snapshots") or {}).get("features")
+                if not isinstance(features, dict):
+                    continue
+                leaves = _numeric_leaves(features)
+                if not leaves or feature_schema_hash(leaves) != schema:
+                    continue
+                outcome = (record.get("outcome") or {}).get("outcome")
+                if outcome not in self.COMPARABLE_OUTCOMES:
+                    continue
+                cases.append(Case(row["decision_id"], float(row["created_at"]),
+                                  leaves, str(outcome)))
+            if len(page) < page_size:
+                break
+            offset += page_size
         return cases
 
     @staticmethod
@@ -169,8 +221,21 @@ class SimilarCaseMemory:
         return total / len(shared)
 
     def recall(self, features: dict[str, Any], as_of: float) -> dict[str, Any] | None:
-        """k nearest same-schema cases with realised outcomes, or None when
-        fewer than min_cases are comparable (no fabricated analogues)."""
+        """k nearest same-schema cases under the unified contract, or None
+        when fewer than min_cases are comparable (no fabricated analogues).
+
+        Unified contract (PR #8 §5) — every consumer reads these keys:
+
+        - ``comparable_cases``: same-schema resolved cases before ``as_of``
+        - ``neighbors_used``: how many nearest neighbours were returned
+        - ``decisive_cases``: neighbours with a TP1/SL resolution
+        - ``tp1_count`` / ``sl_count``: decisive outcome split
+        - ``win_rate``: tp1/(tp1+sl) as a FRACTION in [0, 1]
+          (``win_rate_unit`` = "fraction_0_to_1"); None when there are no
+          decisive neighbours. OPEN/AMBIGUOUS/EXPIRED/LIMIT_NOT_FILLED
+          never enter the denominator.
+        - ``sample_sufficient``: decisive_cases >= min_decisive
+        """
         leaves = _numeric_leaves(features)
         if not leaves:
             return None
@@ -184,15 +249,20 @@ class SimilarCaseMemory:
         neighbours = [case for _, case in ranked]
         tp1 = sum(1 for c in neighbours if c.outcome == "TP1")
         sl = sum(1 for c in neighbours if c.outcome == "SL")
+        decisive = tp1 + sl
         return {
             "schema_version": MEMORY_SCHEMA_VERSION,
             "as_of": float(as_of),
-            "n_comparable": len(cases),
-            "k": len(neighbours),
-            "tp1": tp1,
-            "sl": sl,
-            "tp1_rate": round(tp1 / max(1, tp1 + sl) * 100, 1) if (tp1 + sl) else None,
+            "comparable_cases": len(cases),
+            "neighbors_used": len(neighbours),
+            "decisive_cases": decisive,
+            "tp1_count": tp1,
+            "sl_count": sl,
+            "win_rate": round(tp1 / decisive, 3) if decisive else None,
+            "win_rate_unit": "fraction_0_to_1",
+            "sample_sufficient": decisive >= self.min_decisive,
             "case_ids": [c.decision_id for c in neighbours],
-            "note": "historical analogues with the same feature schema; evidence "
-                    "to weigh, not an instruction to follow",
+            "note": "historical analogues with the same feature schema; "
+                    "win_rate covers decisive (TP1/SL) outcomes only — "
+                    "evidence to weigh, not an instruction to follow",
         }

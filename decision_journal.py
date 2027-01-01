@@ -34,7 +34,7 @@ _SECRET_KEY_PATTERN = re.compile(
     r"(token|secret|password|api_?key|authorization|credential|chat_?id|"
     r"bot_?token|login|account_?number|cookie|session_?id)", re.IGNORECASE)
 
-SNAPSHOT_KINDS = ("market", "features", "macro", "research", "gex")
+SNAPSHOT_KINDS = ("market", "features", "macro", "research", "gex", "reasoning")
 
 
 class JournalError(RuntimeError):
@@ -79,7 +79,7 @@ class DecisionJournal:
         self._shared = None if isinstance(db, str) else db
         self._ensure_schema()
 
-    # ── schema ────────────────────────────────────────────────────────
+    # ── schema ────────────────────────────────────────────────
     def _connect(self):
         if self._shared is not None:
             return _SharedConnection(self._shared)
@@ -117,13 +117,21 @@ class DecisionJournal:
                 PRIMARY KEY(decision_id, kind))""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_decisions_created "
                        "ON decisions(created_at DESC)")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_decisions_completed "
+                "ON decisions(outcome_at DESC, created_at DESC) "
+                "WHERE outcome_json IS NOT NULL AND outcome_at IS NOT NULL")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_decisions_pending_signal "
+                "ON decisions(created_at DESC) WHERE outcome_json IS NULL "
+                "AND json_extract(signal_json, '$.decision') IN ('BUY','SELL')")
             version = int(db.execute("PRAGMA user_version").fetchone()[0])
             if version < DECISIONS_SCHEMA_VERSION:
                 # user_version participates in the surrounding transaction:
                 # the stamp rolls back with any failed DDL (atomic, idempotent).
                 db.execute(f"PRAGMA user_version={DECISIONS_SCHEMA_VERSION}")
 
-    # ── writes ────────────────────────────────────────────────────────
+    # ── writes ────────────────────────────────────────────────
     def record_cycle(self, *, symbol: str, session: str, bar_ts: int,
                      data_quality: str, committee: dict[str, Any],
                      risk: dict[str, Any] | None = None,
@@ -225,7 +233,7 @@ class DecisionJournal:
                            (value, decision_id))
         return changed
 
-    # ── reads ─────────────────────────────────────────────────────────
+    # ── reads ─────────────────────────────────────────────────
     @staticmethod
     def _row_to_decision(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
@@ -248,20 +256,77 @@ class DecisionJournal:
             decision["snapshots"] = {s["kind"]: json.loads(s["payload_json"]) for s in snaps}
             return decision
 
-    def list_decisions(self, limit: int = 50, *, symbol: str | None = None) -> list[dict]:
+    def list_decisions(self, limit: int = 50, *, offset: int = 0,
+                       symbol: str | None = None) -> list[dict]:
         with self._connect() as db:
             if symbol:
                 rows = db.execute(
                     "SELECT decision_id, created_at, symbol, session, bar_ts, data_quality, "
-                    "model_provider, latency_ms, outcome_json IS NOT NULL AS has_outcome "
-                    "FROM decisions WHERE symbol=? ORDER BY created_at DESC LIMIT ?",
-                    (symbol, limit)).fetchall()
+                    "model_provider, latency_ms, outcome_json IS NOT NULL AS has_outcome, "
+                    "outcome_at "
+                    "FROM decisions WHERE symbol=? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (symbol, int(limit), int(offset))).fetchall()
             else:
                 rows = db.execute(
                     "SELECT decision_id, created_at, symbol, session, bar_ts, data_quality, "
-                    "model_provider, latency_ms, outcome_json IS NOT NULL AS has_outcome "
-                    "FROM decisions ORDER BY created_at DESC LIMIT ?",
-                    (limit,)).fetchall()
+                    "model_provider, latency_ms, outcome_json IS NOT NULL AS has_outcome, "
+                    "outcome_at "
+                    "FROM decisions ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (int(limit), int(offset))).fetchall()
+            return [dict(row) for row in rows]
+
+    def completed_decisions(self, *, as_of: float, limit: int = 500,
+                            offset: int = 0,
+                            symbol: str | None = None) -> list[dict]:
+        """Paged completed decisions whose outcomes were known before as_of.
+
+        A decision may be old while its outcome was recorded later. Both
+        created_at and outcome_at must be strictly before the query instant.
+        """
+        cutoff = float(as_of)
+        with self._connect() as db:
+            if symbol:
+                rows = db.execute(
+                    "SELECT decision_id, created_at, symbol, session, bar_ts, data_quality, "
+                    "model_provider, latency_ms, outcome_json IS NOT NULL AS has_outcome, "
+                    "outcome_at FROM decisions WHERE symbol=? AND outcome_json IS NOT NULL "
+                    "AND outcome_at IS NOT NULL AND outcome_at < ? AND created_at < ? "
+                    "ORDER BY outcome_at DESC, created_at DESC LIMIT ? OFFSET ?",
+                    (symbol, cutoff, cutoff, int(limit), int(offset))).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT decision_id, created_at, symbol, session, bar_ts, data_quality, "
+                    "model_provider, latency_ms, outcome_json IS NOT NULL AS has_outcome, "
+                    "outcome_at FROM decisions WHERE outcome_json IS NOT NULL "
+                    "AND outcome_at IS NOT NULL AND outcome_at < ? AND created_at < ? "
+                    "ORDER BY outcome_at DESC, created_at DESC LIMIT ? OFFSET ?",
+                    (cutoff, cutoff, int(limit), int(offset))).fetchall()
+            return [dict(row) for row in rows]
+
+    def ungraded_decisions(self, *, limit: int = 500, offset: int = 0,
+                            symbol: str | None = None) -> list[dict]:
+        """Qualified BUY/SELL signals still awaiting an outcome, newest first.
+
+        WAIT cycles and non-signal journal rows are excluded in SQL. Results
+        are paged so a growing completed history cannot hide old signals.
+        """
+        with self._connect() as db:
+            if symbol:
+                rows = db.execute(
+                    "SELECT decision_id, created_at, symbol, session, bar_ts, data_quality, "
+                    "model_provider, latency_ms, 0 AS has_outcome "
+                    "FROM decisions WHERE symbol=? AND outcome_json IS NULL "
+                    "AND json_extract(signal_json, '$.decision') IN ('BUY','SELL') "
+                    "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (symbol, int(limit), int(offset))).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT decision_id, created_at, symbol, session, bar_ts, data_quality, "
+                    "model_provider, latency_ms, 0 AS has_outcome "
+                    "FROM decisions WHERE outcome_json IS NULL "
+                    "AND json_extract(signal_json, '$.decision') IN ('BUY','SELL') "
+                    "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (int(limit), int(offset))).fetchall()
             return [dict(row) for row in rows]
 
 

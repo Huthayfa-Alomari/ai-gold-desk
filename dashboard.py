@@ -14,6 +14,7 @@ from pathlib import Path
 
 SECTION_TITLES = {
     "market": "السوق الحالي",
+    "regime": "نظام السوق (سياق فقط — لا تصويت)",
     "structure": "بنية السوق وسيولة",
     "fib": "مناطق فيبوناتشي",
     "fvg": "فجوات القيمة العادلة",
@@ -79,6 +80,10 @@ def _fmt(value, fallback="—") -> str:
     return fallback if value is None else str(value)
 
 
+def _pct(value) -> str:
+    return f"{value}%" if isinstance(value, (int, float)) else "—"
+
+
 def render_html(state: dict) -> str:
     """state is a plain dict assembled by the orchestrator; every field optional."""
     generated = escape(state.get("generated_at",
@@ -104,6 +109,15 @@ def render_html(state: dict) -> str:
         ("السبريد (نقطة)", _fmt(market.get("spread_points"))),
         ("آخر شمعة مغلقة", _fmt(market.get("last_closed_bar"))),
         ("ATR H1", _price(market.get("atr_h1"))),
+    ])))
+
+    regime = state.get("regime") or {}
+    parts.append(_section(SECTION_TITLES["regime"], _kv([
+        ("نظام السوق (H1)", _fmt(regime.get("label"))),
+        ("الثقة", _pct(regime.get("confidence"))),
+        ("مسار الملامح", _fmt(regime.get("drift_summary"))),
+        ("توافق الأطر الزمنية", _fmt(regime.get("mtf_alignment"))),
+        ("درجة التوافق", _pct(regime.get("confluence_score"))),
     ])))
 
     structure = state.get("structure") or {}
