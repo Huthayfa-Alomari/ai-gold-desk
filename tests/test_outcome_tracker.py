@@ -375,7 +375,8 @@ def test_old_signal_graded_from_provider_history(journal):
     read-only history supplied through the history_provider callback — the
     live window alone cannot reach it."""
     commit_signal(journal, decision_ts=AS_OF, reference_bar_ts=AS_OF - 900)
-    deep = bars_from(AS_OF, [(2000, 2012, 1999, 2011)])          # covers the decision
+    deep_rows = [(2000, 2012, 1999, 2011)] + [(2000, 2002, 1998, 2001)] * 259
+    deep = bars_from(AS_OF, deep_rows)                            # full requested span
     live = bars_from(AS_OF + 50 * 900, [(2000, 2002, 1999, 2001)])  # recent, quiet
     tracker = OutcomeTracker(journal)
     # The live window cannot grade the old signal on its own.
@@ -411,6 +412,8 @@ def test_pending_discovery_pages_beyond_2000_decisions(journal):
     a fixed listing window."""
     did = commit_signal(journal, at=500.0)                   # oldest record
     _insert_filler_decisions(journal._path, count=2050, start_created_at=600.0)
+    # Empty/WAIT journal rows are not eligible signals.
+    assert [row["decision_id"] for row in journal.ungraded_decisions(limit=500)] == [did]
     bars = bars_from(AS_OF + 900, [(2000, 2012, 1999, 2011)])
     counters = OutcomeTracker(journal).run({"XAUUSD": bars})
     assert counters["TP1"] == 1                              # found and graded
@@ -533,3 +536,18 @@ def test_insane_ohlc_bar_truncates_window(journal):
     tp = bars_from(AS_OF + 2700, [(2002, 2013, 2001, 2012)])
     counters = OutcomeTracker(journal).run({"XAUUSD": pd.concat([good, insane, tp])})
     assert counters["still_open"] == 1
+
+
+def test_incomplete_deep_history_never_grades_recent_disconnected_bars(journal):
+    did = commit_signal(journal, decision_ts=AS_OF)
+    live = bars_from(AS_OF + 50 * 900, [(2000, 2012, 1999, 2011)])
+    partial = bars_from(AS_OF, [(2000, 2002, 1998, 2001)])
+
+    def provider(symbol, count):
+        return partial
+
+    counters = OutcomeTracker(journal).run(
+        {"XAUUSD": live}, history_provider=provider)
+    assert counters["still_open"] == 1
+    assert counters["TP1"] == 0 and counters["graded"] == 0
+    assert journal.get_decision(did)["outcome"] is None
