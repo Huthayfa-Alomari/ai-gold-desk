@@ -403,8 +403,9 @@ class OutcomeTracker:
             bars = bars_by_symbol.get(signal.symbol)
             if bars is None or bars.empty:
                 bars = None
-            required_gap = _bar_step(bars) * (
+            required_gap = (_bar_step(bars) * (
                 1 if signal.boundary_inclusive else 2)
+                if bars is not None and not bars.empty else 0)
             if (bars is not None and not bars.empty
                     and int(bars.time.min()) - signal.grading_boundary
                     >= required_gap):
