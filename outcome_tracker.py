@@ -502,17 +502,28 @@ def register_research_signal(journal: DecisionJournal, *, symbol: str,
     return decision_id
 
 
-def outcome_summary(journal: DecisionJournal, limit: int = 2000) -> dict:
-    """Aggregate completed hypothetical outcomes (learning inputs)."""
+def outcome_summary(journal: DecisionJournal, limit: int | None = None) -> dict:
+    """Aggregate all hypothetical outcomes; optionally cap for callers.
+
+    By default, page through the complete journal instead of silently
+    understating long-running totals at an arbitrary 2,000-row limit.
+    """
     counts = {"TP1": 0, "SL": 0, "AMBIGUOUS": 0, "LIMIT_NOT_FILLED": 0,
               "EXPIRED": 0, "OPEN": 0, "total": 0}
-    for row in journal.list_decisions(limit=limit):
-        counts["total"] += 1
-        if not row["has_outcome"]:
-            counts["OPEN"] += 1
-            continue
-        record = journal.get_decision(row["decision_id"]) or {}
-        outcome = (record.get("outcome") or {}).get("outcome")
-        if outcome in counts:
-            counts[outcome] += 1
+    page_size, offset = 500, 0
+    while limit is None or offset < int(limit):
+        page_limit = page_size if limit is None else min(page_size, int(limit) - offset)
+        page = journal.list_decisions(limit=page_limit, offset=offset)
+        for row in page:
+            counts["total"] += 1
+            if not row["has_outcome"]:
+                counts["OPEN"] += 1
+                continue
+            record = journal.get_decision(row["decision_id"]) or {}
+            outcome = (record.get("outcome") or {}).get("outcome")
+            if outcome in counts:
+                counts[outcome] += 1
+        if len(page) < page_limit:
+            break
+        offset += page_limit
     return counts
