@@ -68,16 +68,23 @@ class AgentPerformance:
         """Completed, decisive cycles from the journal (optionally only
         those recorded before as_of — no future information)."""
         rows = []
-        for row in self.journal.list_decisions(limit=2000):
-            if not row["has_outcome"]:
-                continue
-            if as_of is not None and float(row["created_at"]) >= float(as_of):
-                continue
-            record = self.journal.get_decision(row["decision_id"]) or {}
-            outcome = (record.get("outcome") or {}).get("outcome")
-            if outcome not in {"TP1", "SL"}:
-                continue
-            rows.append((record, outcome == "TP1"))
+        cutoff = float(as_of) if as_of is not None else float("inf")
+        page_size, offset = 500, 0
+        while True:
+            page = self.journal.completed_decisions(
+                as_of=cutoff, limit=page_size, offset=offset)
+            for row in page:
+                if float(row["created_at"]) >= cutoff:
+                    continue
+                record = self.journal.get_decision(row["decision_id"]) or {}
+                if float(record.get("outcome_at") or float("inf")) >= cutoff:
+                    continue
+                outcome = (record.get("outcome") or {}).get("outcome")
+                if outcome in {"TP1", "SL"}:
+                    rows.append((record, outcome == "TP1"))
+            if len(page) < page_size:
+                break
+            offset += page_size
         return rows
 
     def agent_calls(self, as_of: float | None = None) -> dict[str, list[dict]]:
@@ -245,14 +252,16 @@ class AgentPerformance:
             ci = entry.get("directional_accuracy_ci")
             indep = entry.get("independent_accuracy")
             indep_ci = entry.get("independent_accuracy_ci")
+            agreement_text = "—" if acc is None else f"{acc}%"
+            agreement_ci = f" ({ci[0]}–{ci[1]})" if ci else ""
+            independent_text = "—" if indep is None else f"{indep}%"
+            independent_ci = (f" ({indep_ci[0]}–{indep_ci[1]})"
+                              if indep_ci else "")
             rows.append(
                 f"<tr><td>{html.escape(agent)}</td>"
                 f"<td>{entry.get('sample', '—')}</td>"
-                f"<td>{'—' if acc is None else f'{acc}%'}"
-                f"{' (' + str(ci[0]) + '–' + str(ci[1]) + ')' if ci else ''}</td>"
-                f"<td>{'—' if indep is None else f'{indep}%'}"
-                f"{' (' + str(indep_ci[0]) + '–' + str(indep_ci[1]) + ')'
-                  if indep_ci else ''} "
+                f"<td>{agreement_text}{agreement_ci}</td>"
+                f"<td>{independent_text}{independent_ci} "
                 f"({entry.get('independent_sample', '—')})</td>"
                 f"<td>{entry.get('calibration', {}).get('brier', '—')}</td></tr>")
         agent_table = ("<table border='1' cellpadding='4'><tr><th>Analyst</th>"
