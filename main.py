@@ -557,7 +557,14 @@ def _m15_history_provider(symbol: str, count: int):
     if symbol != SYMBOL:
         return None
     try:
-        return DATA.candles("M15", int(count))
+        requested = max(1, int(count))
+        frame = DATA.candles("M15", requested)
+        if len(frame) < requested:
+            logging.warning(
+                "m15 history incomplete for %s: requested %s closed bars, received %s",
+                symbol, requested, len(frame))
+            return None
+        return frame
     except Exception as exc:            # noqa: BLE001 — PENDING, never a guess
         logging.warning("m15 history provider failed for %s: %s", symbol, exc)
         return None
