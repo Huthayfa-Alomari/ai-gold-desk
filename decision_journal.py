@@ -256,22 +256,23 @@ class DecisionJournal:
             decision["snapshots"] = {s["kind"]: json.loads(s["payload_json"]) for s in snaps}
             return decision
 
-    def list_decisions(self, limit: int = 50, *, symbol: str | None = None) -> list[dict]:
+    def list_decisions(self, limit: int = 50, *, offset: int = 0,
+                       symbol: str | None = None) -> list[dict]:
         with self._connect() as db:
             if symbol:
                 rows = db.execute(
                     "SELECT decision_id, created_at, symbol, session, bar_ts, data_quality, "
                     "model_provider, latency_ms, outcome_json IS NOT NULL AS has_outcome, "
                     "outcome_at "
-                    "FROM decisions WHERE symbol=? ORDER BY created_at DESC LIMIT ?",
-                    (symbol, limit)).fetchall()
+                    "FROM decisions WHERE symbol=? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (symbol, int(limit), int(offset))).fetchall()
             else:
                 rows = db.execute(
                     "SELECT decision_id, created_at, symbol, session, bar_ts, data_quality, "
                     "model_provider, latency_ms, outcome_json IS NOT NULL AS has_outcome, "
                     "outcome_at "
-                    "FROM decisions ORDER BY created_at DESC LIMIT ?",
-                    (limit,)).fetchall()
+                    "FROM decisions ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (int(limit), int(offset))).fetchall()
             return [dict(row) for row in rows]
 
     def completed_decisions(self, *, as_of: float, limit: int = 500,
