@@ -15,6 +15,7 @@ Orchestration order per meeting cycle:
 from __future__ import annotations
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -24,6 +25,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from adversarial_critic import AdversarialCritic
+from advisory_reviewer import advisory_review
 from calibration_metrics import decision_calibration
 from committee import (AnalysisCache, CommitteeError, CommitteeExecutor,
                        CommitteeExecutorConfig, run_committee)
@@ -308,7 +310,7 @@ def _learning_evidence(features: dict, as_of_ts: float) -> dict:
         return {}
 
 
-def _research_evidence(frames: dict, now: datetime) -> dict:
+def _research_evidence(frames: dict, now: datetime, macro: dict | None = None) -> dict:
     """Feature + strategy evidence handed to the committee's quant school."""
     m15, h1, h4 = frames.get("M15"), frames.get("H1"), frames.get("H4")
     evidence: dict = {"generated_at": now.isoformat(timespec="seconds")}
@@ -337,9 +339,13 @@ def _research_evidence(frames: dict, now: datetime) -> dict:
                               for tf, state in regime_states.items()}
         evidence["mtf_context"] = build_mtf_context(frames, regime_states)
 
-    # §6: retrieved knowledge with citations — local Ollama RAG over the
-    # provenance-carrying store, keyword fallback, always best-effort.
-    knowledge = _knowledge_context()
+    # §6/§8: retrieved knowledge with citations — local Ollama RAG over the
+    # provenance-carrying store, keyword fallback, always best-effort. The
+    # QUERY is built from this cycle's decision context (regime, MTF,
+    # volatility, macro, session) BEFORE any retrieval runs, so retrieval
+    # can never feed its own query (no circular dependency).
+    knowledge = _knowledge_context(
+        _knowledge_query(evidence, macro or {}, now))
     if knowledge:
         evidence["knowledge"] = knowledge
 
@@ -387,8 +393,67 @@ def _research_evidence(frames: dict, now: datetime) -> dict:
     return evidence
 
 
-def _knowledge_context(query: str = "gold macro drivers federal reserve "
-                        "inflation real yields dollar outlook") -> dict:
+def _knowledge_query(evidence: dict, macro: dict, now: datetime) -> str:
+    """§8: build the retrieval query FROM this cycle's decision context.
+
+    Deterministic keywords from the H1 regime (label + drift), MTF
+    alignment and HTF bias, H1 structure, the volatility state, the macro
+    rating/drivers and the trading session — instead of one static string
+    that asked the same question every cycle.
+
+    Inputs are ONLY decision-time market/regime/calendar facts collected
+    BEFORE retrieval: the knowledge store itself can never influence its
+    own query (no circular dependency), and an empty context degrades to
+    a plain "gold XAUUSD" query rather than failing.
+    """
+    terms: list[str] = ["gold", "XAUUSD"]
+    regime_h1 = (evidence.get("regime") or {}).get("H1") or {}
+    label = str(regime_h1.get("label") or "").strip()
+    if label and label != "uncertain":
+        terms.append(label.replace("_", " "))
+    drift = ((regime_h1.get("drift") or {}).get("summary") or "").strip()
+    if drift:
+        terms.append(drift)
+    mtf = evidence.get("mtf_context") or {}
+    alignment = str(mtf.get("alignment") or "").strip()
+    if alignment:
+        terms.append({
+            "ALIGNED_BUY": "bullish multi-timeframe alignment",
+            "ALIGNED_SELL": "bearish multi-timeframe alignment",
+        }.get(alignment, f"{alignment.replace('_', ' ')} timeframes"))
+    htf_bias = str(((mtf.get("htf_bias") or {}).get("direction")) or "").strip()
+    if htf_bias:
+        terms.append(f"{htf_bias} higher timeframe bias")
+    structure_trend = str(((evidence.get("structure_h1") or {})
+                           .get("trend")) or "").strip()
+    if structure_trend:
+        terms.append(f"{structure_trend} trend structure")
+    # Volatility state: the regime label carries it when it matters, and
+    # the auditable feature vector quantifies it.
+    features = regime_h1.get("features") or {}
+    atr_pct = features.get("atr_pct")
+    if isinstance(atr_pct, (int, float)):
+        if atr_pct >= 130:
+            terms.append("high volatility expansion")
+        elif atr_pct <= 75:
+            terms.append("low volatility compression")
+    # Macro context: the calendar-driven rating and its top drivers.
+    rating = str(macro.get("rating") or "").strip().lower()
+    if rating and rating != "insufficient_data":
+        terms.append(f"macro {rating}")
+    for driver in (macro.get("drivers") or [])[:3]:
+        category = str(driver).split(":", 1)[0].strip().replace("_", " ")
+        if category:
+            terms.append(category)
+    session_label = next((name for name in ("asia", "london", "newyork_am",
+                                            "newyork_pm")
+                          if in_session(now, name)), "")
+    if session_label:
+        terms.append(f"{session_label.replace('_', ' ')} session")
+    return " ".join(dict.fromkeys(terms))       # order-preserving dedupe
+
+
+def _knowledge_context(query: str = "gold XAUUSD") -> dict:
     """Cited knowledge retrieval for the committee (never a vote).
 
     Local Ollama embeddings first; when they are unavailable the EXPLICIT
@@ -429,9 +494,15 @@ def _supervise(result: dict, research: dict, macro: dict, now: datetime,
                stated_confidence: int):
     """§20.A/B/C pipeline: reasoning summary -> critic -> supervisor.
 
-    Returns (supervision, critic_report, reasoning_summary). Any internal
-    failure fails CLOSED to FORCE_WAIT — a supervision layer that cannot
-    run must not become a rubber stamp.
+    Returns (supervision, critic_report, reasoning_summary, advisory).
+    Any internal failure fails CLOSED to FORCE_WAIT — a supervision layer
+    that cannot run must not become a rubber stamp.
+
+    §9: the deterministic layers (critic + supervisor) are CODE RULES,
+    not AI models. When ADVISORY_LLM_ENABLED is set, an optional LLM
+    second opinion (advisory_reviewer) ANNOTATES the already-recorded
+    verdict; it is returned as pure annotation and can never override an
+    objection, raise confidence, or approve anything.
     """
     try:
         calibration = decision_calibration(JOURNAL, now.timestamp(),
@@ -444,12 +515,52 @@ def _supervise(result: dict, research: dict, macro: dict, now: datetime,
             basis=calibration["basis"])
         supervision = RESEARCH_SUPERVISOR.review(summary, critic,
                                                  stated_confidence, state)
-        return supervision, critic, summary
+        advisory = _advisory_annotation(summary, critic, supervision)
+        return supervision, critic, summary, advisory
     except Exception as exc:                    # noqa: BLE001 — fail closed
         logging.error("supervision layer failed (failing closed): %s", exc)
         return (SupervisionVerdict(
             "FORCE_WAIT", (f"supervision unavailable: {exc}",)),
-            None, None)
+            None, None, None)
+
+
+def _advisory_annotation(summary, critic, supervision):
+    """§9: optional advisory-only LLM second opinion, default OFF.
+
+    Pure annotation attached to the journal — nothing downstream reads it,
+    and its payload carries explicit non-authority markers.
+    """
+    if os.getenv("ADVISORY_LLM_ENABLED", "").strip().lower() \
+            not in {"1", "true", "yes", "on"}:
+        return None
+    try:
+        _quick, deep = llm_clients()
+        return advisory_review(
+            summary.audit_payload() if summary is not None else {},
+            critic.audit() if critic is not None else {},
+            supervision.audit(), llm=deep)
+    except Exception as exc:                    # noqa: BLE001 — advisory only
+        logging.warning("advisory reviewer unavailable: %s", exc)
+        return None
+
+
+def _m15_history_provider(symbol: str, count: int):
+    """Deep read-only M15 history for outcome tracking (PR #8 §3).
+
+    Goes through the same MarketData interface the analysts use — closed
+    candles only, zero execution authority — so the tracker can reach back
+    to signals older than the live window without assuming the default
+    ~300 bars cover every pending signal. Any failure (or a symbol this
+    engine does not trade) returns None: the signal simply stays PENDING
+    instead of being guessed.
+    """
+    if symbol != SYMBOL:
+        return None
+    try:
+        return DATA.candles("M15", int(count))
+    except Exception as exc:            # noqa: BLE001 — PENDING, never a guess
+        logging.warning("m15 history provider failed for %s: %s", symbol, exc)
+        return None
 
 
 def meeting() -> bool:
@@ -477,10 +588,14 @@ def meeting() -> bool:
         return True
 
     # §5 feedback loop: grade pending research signals against the fresh
-    # canonical-UTC M15 window (post-decision bars only). Tracking failures
-    # must never block the live cycle — grading is idempotent and resumable.
+    # canonical-UTC M15 window (bars that OPENED at/after each signal's
+    # decision instant only). Tracking failures must never block the live
+    # cycle — grading is idempotent and resumable. Signals older than the
+    # live window get deeper read-only history via MarketData.
     try:
-        graded = OUTCOME_TRACKER.run({SYMBOL: frames["M15"]})
+        graded = OUTCOME_TRACKER.run(
+            {SYMBOL: frames["M15"]}, now_ts=time.time(),
+            history_provider=_m15_history_provider)
         if graded["graded"]:
             STORE.append_event("outcome_tracker", dict(graded))
             logging.info("outcome tracker: %s graded, %s open (journal: %s)",
@@ -490,8 +605,9 @@ def meeting() -> bool:
     except Exception as exc:  # noqa: BLE001 — resilience: journal stays usable
         logging.error("Outcome tracking failed: %s", exc)
 
-    market = {tf: facts(frame) for tf, frame in frames.items()}
-    research = _research_evidence(frames, now)
+    # Macro context is computed BEFORE the research evidence so the §8
+    # knowledge-retrieval query can carry this cycle's macro rating and
+    # drivers (decision-time calendar facts only — never retrieved text).
     macro = macro_view(now.strftime("%Y-%m-%d"))
     if not macro.get("available"):
         message = "NO TRADE: macro/news analyst unavailable; no execution allowed."
@@ -501,6 +617,9 @@ def meeting() -> bool:
             TELEGRAM.send_text(message)
         STORE.append_event("macro_block", {"macro": macro})
         return True
+
+    market = {tf: facts(frame) for tf, frame in frames.items()}
+    research = _research_evidence(frames, now, macro)
 
     try:
         market_snapshot = build_market_snapshot(
@@ -539,7 +658,7 @@ def meeting() -> bool:
     # WAIT, or cap the stated confidence; it can only REDUCE confidence,
     # never inflate it. Fail-closed: if the supervision layer itself fails,
     # no signal leaves this cycle.
-    supervision, critic_report, reasoning_summary = _supervise(
+    supervision, critic_report, reasoning_summary, advisory = _supervise(
         result, research, macro, now, final_decision.confidence)
     if final_decision.decision in {"BUY", "SELL"}:
         if supervision.blocks_signal:
@@ -586,7 +705,11 @@ def meeting() -> bool:
                        "final_decision": result["final_decision"],
                        "adversarial_critic": critic_report.audit()
                        if critic_report else {"error": "unavailable"},
-                       "research_supervisor": supervision.audit()},
+                       "research_supervisor": supervision.audit(),
+                       # §9: optional LLM second opinion — journaled as pure
+                       # annotation; nothing downstream reads it.
+                       **({"advisory_reviewer": advisory}
+                          if advisory is not None else {})},
             model_provider=LLM_PROVIDER,
             prompt_version=METHOD_FINGERPRINT,
             calendar_context=macro,
@@ -716,6 +839,18 @@ def meeting() -> bool:
     STORE.append_event("risk_decision", risk_decision.model_dump(mode="json"))
     STORE.append_event("final_decision", result["final_decision"])
 
+    # §2 P0 (no look-ahead): decision_ts is the wall-clock UTC instant the
+    # signal is ISSUED — captured here, after the committee, the research
+    # supervisor and the Risk Manager checks have all completed, directly
+    # before the final plan is journaled. The outcome tracker grades ONLY
+    # bars opening at/after this instant, so no candle the analysis could
+    # have already seen can ever decide a grade. ceil() keeps a bar opening
+    # in the same second from leaking sub-second pre-decision movement.
+    # reference_bar_ts (and legacy as_of) stay separate: they record the
+    # last M15 bar CLOSED when the committee ANALYSED the market — the
+    # analysis instant and the issue instant can diverge.
+    decision_ts = int(math.ceil(time.time()))
+    reference_bar_ts = int(frames["M15"].time.iloc[-1])
     signal_id = uuid.uuid4().hex[:16]
     plan["signal_id"] = signal_id
     if decision_id:
@@ -728,9 +863,13 @@ def meeting() -> bool:
                         "stop_loss": float(plan["stop_loss"]),
                         "take_profit": float(plan["take_profit"]),
                         "entry_type": "MARKET",
-                        # Decision instant for no-look-ahead grading: the last
-                        # M15 bar that was CLOSED when the committee decided.
-                        "as_of": int(frames["M15"].time.iloc[-1]),
+                        # Provenance pair (kept separate by contract):
+                        # as_of/reference_bar_ts = last CLOSED M15 bar the
+                        # analysis referenced; decision_ts = issue instant,
+                        # the grading boundary for outcome tracking.
+                        "as_of": reference_bar_ts,
+                        "decision_ts": decision_ts,
+                        "reference_bar_ts": reference_bar_ts,
                         "supervisor_verdict": supervision.verdict,
                         **({"supervisor_confidence_cap":
                             supervision.confidence_cap}
