@@ -95,30 +95,37 @@ class CalibrationAdvisor:
         on trades they opposed.
         """
         per_agent: dict[str, list[dict[str, Any]]] = {}
-        for row in self.journal.list_decisions(limit=1000):
-            if float(row["created_at"]) >= float(as_of) or not row["has_outcome"]:
-                continue
-            record = self.journal.get_decision(row["decision_id"]) or {}
-            outcome = (record.get("outcome") or {}).get("outcome")
-            if outcome not in {"TP1", "SL"}:
-                continue                       # only decisive outcomes grade a call
-            win = outcome == "TP1"
-            committee = record.get("committee") or {}
-            for role, first in (committee.get("initial") or {}).items():
-                direction = first.get("direction")
-                if direction not in {"BUY", "SELL"}:
-                    continue                   # abstentions carry no calibration data
-                confidence = first.get("confidence")
-                if not isinstance(confidence, (int, float)):
+        page_size, offset = 500, 0
+        while True:
+            page = self.journal.completed_decisions(
+                as_of=float(as_of), limit=page_size, offset=offset)
+            for row in page:
+                if float(row["created_at"]) >= float(as_of):
                     continue
-                # An analyst whose direction matched the traded side is graded
-                # on that trade; opposing analysts are not graded on it.
-                side = (record.get("signal") or {}).get("decision") or \
-                    (record.get("committee", {}).get("final_decision") or {}).get("decision")
-                if side in {"BUY", "SELL"} and direction != side:
+                record = self.journal.get_decision(row["decision_id"]) or {}
+                if float(record.get("outcome_at") or float("inf")) >= float(as_of):
                     continue
-                per_agent.setdefault(str(role), []).append(
-                    {"confidence": float(confidence), "win": win})
+                outcome = (record.get("outcome") or {}).get("outcome")
+                if outcome not in {"TP1", "SL"}:
+                    continue
+                win = outcome == "TP1"
+                committee = record.get("committee") or {}
+                for role, first in (committee.get("initial") or {}).items():
+                    direction = (first or {}).get("direction")
+                    if direction not in {"BUY", "SELL"}:
+                        continue
+                    confidence = first.get("confidence")
+                    if not isinstance(confidence, (int, float)):
+                        continue
+                    side = (record.get("signal") or {}).get("decision") or \
+                        (record.get("committee", {}).get("final_decision") or {}).get("decision")
+                    if side in {"BUY", "SELL"} and direction != side:
+                        continue
+                    per_agent.setdefault(str(role), []).append(
+                        {"confidence": float(confidence), "win": win})
+            if len(page) < page_size:
+                break
+            offset += page_size
         return per_agent
 
     def evidence(self, as_of: float) -> dict[str, Any]:
@@ -174,21 +181,30 @@ class SimilarCaseMemory:
 
     def _load_cases(self, as_of: float, schema: str) -> list[Case]:
         cases: list[Case] = []
-        for row in self.journal.list_decisions(limit=2000):
-            if float(row["created_at"]) >= float(as_of) or not row["has_outcome"]:
-                continue                       # temporal leakage protection
-            record = self.journal.get_decision(row["decision_id"]) or {}
-            features = (record.get("snapshots") or {}).get("features")
-            if not isinstance(features, dict):
-                continue
-            leaves = _numeric_leaves(features)
-            if not leaves or feature_schema_hash(leaves) != schema:
-                continue                       # only same-schema cases compare
-            outcome = (record.get("outcome") or {}).get("outcome")
-            if outcome not in self.COMPARABLE_OUTCOMES:
-                continue
-            cases.append(Case(row["decision_id"], float(row["created_at"]),
-                              leaves, str(outcome)))
+        page_size, offset = 500, 0
+        while True:
+            page = self.journal.completed_decisions(
+                as_of=float(as_of), limit=page_size, offset=offset)
+            for row in page:
+                if float(row["created_at"]) >= float(as_of):
+                    continue
+                record = self.journal.get_decision(row["decision_id"]) or {}
+                if float(record.get("outcome_at") or float("inf")) >= float(as_of):
+                    continue
+                features = (record.get("snapshots") or {}).get("features")
+                if not isinstance(features, dict):
+                    continue
+                leaves = _numeric_leaves(features)
+                if not leaves or feature_schema_hash(leaves) != schema:
+                    continue
+                outcome = (record.get("outcome") or {}).get("outcome")
+                if outcome not in self.COMPARABLE_OUTCOMES:
+                    continue
+                cases.append(Case(row["decision_id"], float(row["created_at"]),
+                                  leaves, str(outcome)))
+            if len(page) < page_size:
+                break
+            offset += page_size
         return cases
 
     @staticmethod
