@@ -30,8 +30,8 @@ from typing import Any, Iterable
 import numpy as np
 
 UNDEFINED_NO_GROSS_LOSS = "undefined_no_gross_loss"
-EQUITY_CURVE_METHOD = ("cumulative R from 0 (additive); drawdown = running "
-                       "max - equity; duration/recovery counted in trades")
+EQUITY_CURVE_METHOD = ("cumulative R from initial 0R equity (additive); drawdown "
+                       "includes initial point; duration/recovery in trades")
 
 
 def wilson_ci(wins: int, n: int, z: float = 1.96) -> tuple[float, float] | None:
@@ -73,12 +73,14 @@ def profit_factor(r_values: Iterable[float]) -> dict[str, Any]:
     """
     r = _r_array(r_values)
     wins = r[r > 0]
-    losses = r[r <= 0]
+    losses = r[r < 0]
+    flats = r[r == 0]
     gross_win = float(wins.sum()) if len(wins) else 0.0
     gross_loss = float(-losses.sum()) if len(losses) else 0.0
     if len(r) == 0:
         return {"trades": 0, "value": None, "winning_trades": 0,
-                "losing_trades": 0, "gross_win_r": None, "gross_loss_r": None}
+                "losing_trades": 0, "flat_trades": 0,
+                "gross_win_r": None, "gross_loss_r": None}
     value: float | str | None
     if gross_loss == 0:
         value = UNDEFINED_NO_GROSS_LOSS if len(wins) else None
@@ -86,6 +88,7 @@ def profit_factor(r_values: Iterable[float]) -> dict[str, Any]:
         value = round(gross_win / gross_loss, 3)
     return {"trades": int(len(r)), "value": value,
             "winning_trades": int(len(wins)), "losing_trades": int(len(losses)),
+            "flat_trades": int(len(flats)),
             "gross_win_r": round(gross_win, 3), "gross_loss_r": round(gross_loss, 3)}
 
 
@@ -104,27 +107,30 @@ def max_drawdown_r(r_values: Iterable[float]) -> dict[str, Any]:
                 "trough_trade": None, "duration_trades": None,
                 "recovery_trades": None, "recovered": None,
                 "underwater_at_end": None, "method": EQUITY_CURVE_METHOD}
-    path = r.cumsum()                        # equity after each trade, from 0
-    running_max = np.maximum.accumulate(path)
-    drawdowns = running_max - path
-    trough = int(np.argmax(drawdowns))
-    max_dd = float(drawdowns[trough])
-    peak_value = float(running_max[trough])
-    # Most recent peak at/before the trough holding that running-max value.
-    peak = int(np.flatnonzero(path[:trough + 1] == peak_value)[-1])
+    # Include the initial balance (0R) as an explicit peak.
+    equity = np.concatenate(([0.0], r.cumsum()))
+    running_max = np.maximum.accumulate(equity)
+    drawdowns = running_max - equity
+    trough_point = int(np.argmax(drawdowns))
+    max_dd = float(drawdowns[trough_point])
+    peak_value = float(running_max[trough_point])
+    peak_point = int(np.flatnonzero(
+        equity[:trough_point + 1] == peak_value)[-1])
     if max_dd <= 0:
-        # No drawdown ever happened: nothing to recover from.
+        peak_trade = trough_trade = None
+        duration = 0
         recovered, recovery = True, 0
     else:
-        # Recovery: the first LATER trade where equity is back at the peak.
-        # at_or_above indices are RELATIVE to the trough, so the first entry
-        # IS the number of trades from trough to recovery.
-        at_or_above = np.flatnonzero(path[trough:] >= peak_value)
-        recovered = bool(len(at_or_above) >= 1)
-        recovery = int(at_or_above[0]) if recovered else None
+        # Point 0 is the initial balance (trade -1); point i+1 is equity after trade i.
+        peak_trade = peak_point - 1
+        trough_trade = trough_point - 1
+        duration = trough_point - peak_point
+        later = np.flatnonzero(equity[trough_point + 1:] >= peak_value)
+        recovered = bool(len(later))
+        recovery = int(later[0]) + 1 if recovered else None
     return {"trades": n, "max_dd_r": round(max_dd, 3),
-            "peak_trade": peak, "trough_trade": trough,
-            "duration_trades": trough - peak,
+            "peak_trade": peak_trade, "trough_trade": trough_trade,
+            "duration_trades": duration,
             "recovery_trades": recovery,
             "recovered": recovered,
             "underwater_at_end": not recovered,
@@ -149,7 +155,8 @@ def expectancy_suite(r_values: Iterable[float]) -> dict[str, Any]:
     else:
         ci = (round(mean, 3), round(mean, 3)) if std == 0 else None
     wins = r[r > 0]
-    losses = r[r <= 0]
+    losses = r[r < 0]
+    flats = r[r == 0]
     avg_win = float(wins.mean()) if len(wins) else None
     avg_loss = float(losses.mean()) if len(losses) else None
     payoff = (round(avg_win / abs(avg_loss), 3)
@@ -160,6 +167,11 @@ def expectancy_suite(r_values: Iterable[float]) -> dict[str, Any]:
             "expectancy_ci95": ci,
             "win_rate": round(len(wins) / n, 4),
             "win_rate_wilson_95": wilson_ci(int(len(wins)), n),
+            "winning_trades": int(len(wins)),
+            "losing_trades": int(len(losses)),
+            "flat_trades": int(len(flats)),
+            "average_win_r": None if avg_win is None else round(avg_win, 3),
+            "average_loss_r": None if avg_loss is None else round(avg_loss, 3),
             "net_r": round(float(r.sum()), 3),
             "profit_factor": pf,
             "payoff_ratio": payoff}
