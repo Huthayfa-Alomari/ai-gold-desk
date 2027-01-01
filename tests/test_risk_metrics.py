@@ -100,3 +100,29 @@ def test_expectancy_suite_empty_sample_claims_nothing():
     assert suite["expectancy_r"] is None and suite["win_rate"] is None
     assert suite["expectancy_ci95"] is None
     assert suite["profit_factor"]["value"] is None
+
+
+def test_max_drawdown_includes_initial_equity_before_first_loss():
+    dd = max_drawdown_r([-1.0, -1.0])
+    assert dd["max_dd_r"] == 2.0
+    assert dd["peak_trade"] == -1
+    assert dd["trough_trade"] == 1
+    assert dd["duration_trades"] == 2
+    assert dd["recovered"] is False
+
+
+def test_break_even_trade_is_flat_not_a_loser():
+    pf = profit_factor([2.0, 0.0, -1.0])
+    assert pf["trades"] == 3
+    assert pf["winning_trades"] == 1
+    assert pf["losing_trades"] == 1
+    assert pf["flat_trades"] == 1
+    assert pf["value"] == 2.0
+
+    suite = expectancy_suite([2.0, 0.0, -1.0])
+    assert suite["winning_trades"] == 1
+    assert suite["losing_trades"] == 1
+    assert suite["flat_trades"] == 1
+    assert suite["average_win_r"] == 2.0
+    assert suite["average_loss_r"] == -1.0
+    assert suite["payoff_ratio"] == 2.0
