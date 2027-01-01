@@ -116,12 +116,18 @@ def audit_frame(frame: pd.DataFrame, timeframe: str, *,
         raise HistoricalDataError(f"Unsupported timeframe {timeframe!r}")
     if top_gap_examples < 0:
         raise ValueError("top_gap_examples must be >= 0")
-    missing = [name for name in ("time", "open", "high", "low", "close")
+    # Prefer canonical UTC time produced by load_timeframe(). For callers
+    # auditing a raw MT5 frame directly, fall back to its preserved time_raw.
+    timestamp_column = ("time" if "time" in frame.columns else
+                        "time_raw" if "time_raw" in frame.columns else None)
+    missing = [name for name in ("open", "high", "low", "close")
                if name not in frame.columns]
+    if timestamp_column is None:
+        missing.insert(0, "time or time_raw")
     if missing:
         raise HistoricalDataError(f"Frame missing columns: {missing}")
 
-    raw_time = pd.to_numeric(frame["time"], errors="coerce").to_numpy(dtype=float)
+    raw_time = pd.to_numeric(frame[timestamp_column], errors="coerce").to_numpy(dtype=float)
     time_invalid = int((~np.isfinite(raw_time)).sum())
     finite = raw_time[np.isfinite(raw_time)]
     non_integer = int((finite != np.floor(finite)).sum())
