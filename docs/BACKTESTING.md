@@ -25,8 +25,11 @@ Uses real MT5 history (Windows + terminal required) and writes
 - `walkforward.py` — chronological folds, minimum-sample gates, Wilson CIs,
   OOS stability and overfit detection (OOS expectancy < half of IS).
 - `montecarlo.py` — seeded bootstrap of the R sequence with optional cost
-  jitter; net-R percentiles, drawdown distribution, risk of ruin,
-  worst losing streak. Deterministic given the seed.
+  jitter; net-R percentiles, drawdown distribution, the
+  drawdown-THRESHOLD probability (`p_drawdown_threshold`, default 10R —
+  NOT called ruin), true risk of ruin only under an explicit account
+  model, worst losing streak. Deterministic given the seed, and every
+  result embeds the actual simulation count and seed.
 - `time_machine.py` — reruns a strategy at a past `as_of` using only candles
   closed before it, grades what happened after (TP/SL within a horizon) and
   stores the experiment for exact replay.
