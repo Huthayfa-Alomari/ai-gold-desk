@@ -1,6 +1,4 @@
 """Integration tests for the orchestrator wiring (no MT5 / network needed)."""
-from __future__ import annotations
-
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +12,7 @@ from news import CalendarError, CalendarEvent, StaticCalendar
 UTC = timezone.utc
 
 
-@pytest.fixture()
+@pytest.fixture
 def clean_calendar(monkeypatch):
     future = datetime.now(timezone.utc) + timedelta(hours=3)
     monkeypatch.setattr(main, "CALENDAR", StaticCalendar([CalendarEvent(future, "NFP")]))
@@ -336,7 +334,7 @@ def _supervision_env(monkeypatch):
 def test_supervise_pipeline_end_to_end(monkeypatch):
     contested, research = _supervision_env(monkeypatch)
     from research_supervisor import CalibrationState
-    supervision, critic, summary = main._supervise(
+    supervision, critic, summary, advisory = main._supervise(
         contested, research, {"available": True, "evidence_sufficient": True},
         datetime.now(timezone.utc), 78)
     # Thin BUY evidence with 3 proponents -> MAJORITY_ONLY_BASIS (high).
@@ -346,6 +344,8 @@ def test_supervise_pipeline_end_to_end(monkeypatch):
     assert summary is not None and summary.hypotheses
     # The calibration input is honest: no history -> unreliable.
     assert summary.information_quality["calibration_reliable"] is False
+    # §9: the advisory reviewer is OFF by default — no annotation at all.
+    assert advisory is None
 
 
 def test_supervise_fails_closed_on_internal_error(monkeypatch):
@@ -353,12 +353,13 @@ def test_supervise_fails_closed_on_internal_error(monkeypatch):
         raise RuntimeError("pipeline exploded")
 
     monkeypatch.setattr(main, "decision_calibration", boom)
-    supervision, critic, summary = main._supervise(
+    supervision, critic, summary, advisory = main._supervise(
         {}, {}, {}, datetime.now(timezone.utc), 60)
     assert supervision.verdict == "FORCE_WAIT"
     assert "supervision unavailable" in supervision.reasons[0]
     assert supervision.blocks_signal is True
     assert critic is None and summary is None
+    assert advisory is None
 
 
 def test_supervision_blocks_convert_decision_to_wait():
@@ -427,3 +428,79 @@ def test_method_governance_change_bar_is_enforced():
     from method_governance import METHOD_CHANGE_REQUIREMENTS
     joined = " ".join(METHOD_CHANGE_REQUIREMENTS)
     assert "human approval" in joined or "human_approval" in joined
+
+
+# ── §8 context-aware knowledge retrieval ──────────────────────────────
+
+def test_knowledge_query_reflects_the_live_decision_context():
+    """The retrieval query carries this cycle's regime, MTF alignment,
+    structure, volatility and macro context — not a static string."""
+    evidence = {
+        "regime": {"H1": {"label": "strong_up_trend",
+                          "drift": {"summary": "trend_strengthening"},
+                          "features": {"atr_pct": 140.0}}},
+        "mtf_context": {"alignment": "ALIGNED_BUY",
+                        "htf_bias": {"direction": "bullish"}},
+        "structure_h1": {"trend": "bullish"},
+    }
+    macro = {"rating": "BEARISH",
+             "drivers": ["inflation_prices: CPI rose 3.1%",
+                         "monetary_policy: FOMC decision"]}
+    now = datetime(2026, 12, 31, 15, 0, tzinfo=timezone.utc)   # newyork_am
+    query = main._knowledge_query(evidence, macro, now)
+    for expected in ("gold", "strong up trend", "trend_strengthening",
+                     "bullish multi-timeframe alignment",
+                     "bullish higher timeframe bias", "bullish trend structure",
+                     "high volatility expansion", "macro bearish",
+                     "inflation prices", "monetary policy", "newyork am session"):
+        assert expected in query, expected
+
+
+def test_knowledge_query_degrades_and_never_circular():
+    """Empty context degrades to a plain gold query; a retrieved knowledge
+    bundle in the evidence NEVER feeds the next query (no circularity)."""
+    now = datetime(2026, 12, 31, 3, 0, tzinfo=timezone.utc)
+    empty = main._knowledge_query({}, {}, now)
+    assert "gold" in empty and "XAUUSD" in empty
+    assert "federal reserve" not in empty           # no static leftovers
+    # A knowledge bundle must not change the query built from context.
+    evidence = {"regime": {"H1": {"label": "high_volatility", "features": {}}}}
+    without = main._knowledge_query(evidence, {}, now)
+    evidence["knowledge"] = {"answer_context": "whatever was retrieved",
+                             "citations": []}
+    assert main._knowledge_query(evidence, {}, now) == without
+
+
+def test_research_evidence_queries_knowledge_from_live_context(monkeypatch):
+    """End-to-end: _research_evidence passes the CONTEXT-AWARE query into
+    the retrieval layer (captured here), including macro terms."""
+    import pandas as pd
+    captured = {}
+    monkeypatch.setattr(main, "_knowledge_context",
+                        lambda query: captured.update(query=query) or {"ok": True})
+    rows = [{"time": 1_800_000_000 + i * 3600, "open": 2000.0, "high": 2001.0,
+             "low": 1999.0, "close": 2000.5, "tick_volume": 100}
+            for i in range(160)]
+    frames = {tf: pd.DataFrame(rows) for tf in ("M15", "H1", "H4", "D1")}
+    macro = {"rating": "BULLISH", "drivers": ["market_conditions: dollar weakened"],
+             "available": True}
+    evidence = main._research_evidence(frames, datetime.now(timezone.utc), macro)
+    assert evidence["knowledge"] == {"ok": True}
+    assert "gold" in captured["query"]
+    assert "macro bullish" in captured["query"]
+    assert "market conditions" in captured["query"]
+
+
+def test_knowledge_failure_never_blocks_the_evidence(monkeypatch):
+    """Retrieval degrading to {} means no knowledge section — the rest of
+    the research evidence is still fully built."""
+    import pandas as pd
+    monkeypatch.setattr(main, "_knowledge_context", lambda query: {})
+    rows = [{"time": 1_800_000_000 + i * 3600, "open": 2000.0, "high": 2001.0,
+             "low": 1999.0, "close": 2000.5, "tick_volume": 100}
+            for i in range(160)]
+    frames = {tf: pd.DataFrame(rows) for tf in ("M15", "H1", "H4", "D1")}
+    evidence = main._research_evidence(frames, datetime.now(timezone.utc), {})
+    assert "knowledge" not in evidence
+    assert "structure_h1" in evidence
+    assert "strategy_signals" in evidence
