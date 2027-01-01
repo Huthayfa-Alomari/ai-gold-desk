@@ -515,11 +515,15 @@ def outcome_summary(journal: DecisionJournal, limit: int | None = None) -> dict:
         page_limit = page_size if limit is None else min(page_size, int(limit) - offset)
         page = journal.list_decisions(limit=page_limit, offset=offset)
         for row in page:
+            record = journal.get_decision(row["decision_id"]) or {}
+            signal = record.get("signal") or {}
+            if signal.get("decision") not in {"BUY", "SELL"}:
+                # WAIT/empty journal cycles are not tracked signals.
+                continue
             counts["total"] += 1
             if not row["has_outcome"]:
                 counts["OPEN"] += 1
                 continue
-            record = journal.get_decision(row["decision_id"]) or {}
             outcome = (record.get("outcome") or {}).get("outcome")
             if outcome in counts:
                 counts[outcome] += 1
