@@ -418,7 +418,20 @@ class OutcomeTracker:
                     logger.warning("history provider failed for %s: %s",
                                    signal.symbol, exc)
                     deeper = None
-                if deeper is not None and not deeper.empty:
+                covered = (
+                    deeper is not None and not deeper.empty
+                    and "time" in deeper.columns
+                    and len(deeper) >= span_bars
+                    and int(deeper.time.min()) <= signal.grading_boundary
+                )
+                if not covered:
+                    bars = None
+                    logger.warning(
+                        "incomplete M15 history for %s decision %s "
+                        "(requested=%s, received=%s); leaving PENDING",
+                        signal.symbol, signal.decision_id, span_bars,
+                        0 if deeper is None else len(deeper))
+                else:
                     bars = pd.concat([bars, deeper]).drop_duplicates(
                         subset="time").sort_values("time")
             if bars is None or bars.empty:
