@@ -143,3 +143,22 @@ def test_concurrent_recorders_produce_distinct_ids(journal):
     ids = {journal.record_cycle(symbol="XAUUSD", session="asia", bar_ts=6,
                                 data_quality="OK", committee={}) for _ in range(25)}
     assert len(ids) == 25                                 # no collisions
+
+
+def test_list_decisions_paginates_with_and_without_symbol_filter(journal):
+    for i in range(5):
+        journal.record_cycle(symbol="XAUUSD" if i % 2 == 0 else "XAGUSD",
+                             session="asia", bar_ts=100 + i,
+                             data_quality="OK", committee={"n": i})
+
+    first = journal.list_decisions(limit=2, offset=0)
+    second = journal.list_decisions(limit=2, offset=2)
+    third = journal.list_decisions(limit=2, offset=4)
+    assert len(first) == 2 and len(second) == 2 and len(third) == 1
+    assert len({row["decision_id"] for row in first + second + third}) == 5
+
+    gold_first = journal.list_decisions(limit=1, offset=0, symbol="XAUUSD")
+    gold_second = journal.list_decisions(limit=1, offset=1, symbol="XAUUSD")
+    assert len(gold_first) == len(gold_second) == 1
+    assert gold_first[0]["decision_id"] != gold_second[0]["decision_id"]
+    assert all(row["symbol"] == "XAUUSD" for row in gold_first + gold_second)
