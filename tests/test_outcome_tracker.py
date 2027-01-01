@@ -562,3 +562,18 @@ def test_old_signal_without_history_provider_stays_pending(journal):
     assert counters["still_open"] == 1
     assert counters["TP1"] == 0 and counters["graded"] == 0
     assert journal.get_decision(did)["outcome"] is None
+
+
+def test_outcome_summary_excludes_wait_and_empty_journal_cycles(journal):
+    signal_id = commit_signal(journal)
+    journal.record_cycle(symbol="XAUUSD", session="asia", bar_ts=AS_OF,
+                         data_quality="OK", committee={},
+                         signal={"decision": "WAIT"})
+    journal.record_cycle(symbol="XAUUSD", session="asia", bar_ts=AS_OF,
+                         data_quality="OK", committee={})
+
+    summary = outcome_summary(journal)
+    assert summary["total"] == 1
+    assert summary["OPEN"] == 1
+    assert summary["TP1"] == summary["SL"] == 0
+    assert journal.get_decision(signal_id)["outcome"] is None
