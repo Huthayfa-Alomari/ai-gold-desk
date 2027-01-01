@@ -404,7 +404,8 @@ class OutcomeTracker:
             if bars is None or bars.empty:
                 bars = None
             if (bars is not None and not bars.empty
-                    and signal.grading_boundary < int(bars.time.min())):
+                    and int(bars.time.min()) - signal.grading_boundary
+                    >= _bar_step(bars)):
                 # A recent fragment cannot grade an old signal: an earlier
                 # unseen bar may already have hit TP/SL. Missing provider or
                 # incomplete history therefore leaves the signal PENDING.
