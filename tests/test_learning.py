@@ -30,7 +30,8 @@ def journal(tmp_path, monkeypatch):
 
 
 def record_case(journal, *, created_at, direction="BUY", confidence=80,
-                agent_direction=None, outcome="TP1", features=None, decision_id=None):
+                agent_direction=None, outcome="TP1", features=None, decision_id=None,
+                outcome_at=None):
     """One completed journal cycle with an outcome and a features snapshot."""
     journal.clock.now = float(created_at)
     agent_direction = agent_direction or direction
@@ -48,6 +49,8 @@ def record_case(journal, *, created_at, direction="BUY", confidence=80,
     )
     journal.attach_snapshot(did, "features", features or {"atr": 10.0, "rsi": 55.0,
                                                           "structure": {"bias": 1}})
+    if outcome_at is not None:
+        journal.clock.now = float(outcome_at)
     journal.record_outcome(did, {"outcome": outcome})
     return did
 
@@ -200,3 +203,17 @@ def test_memory_ranks_by_similarity(journal):
     record_case(journal, created_at=101, features={"atr": 90.0})
     result = memory.recall({"atr": 11.0}, as_of=999_999)
     assert result["case_ids"] == [near_id]      # nearest wins
+
+
+def test_learning_ignores_outcomes_not_yet_known_at_as_of(journal):
+    """An old decision is unavailable until its outcome was recorded."""
+    features = {"atr": 10.0, "rsi": 55.0}
+    record_case(journal, created_at=1000, outcome_at=2000,
+                outcome="TP1", features=features)
+    advisor = CalibrationAdvisor(journal, min_sample=1)
+    memory = SimilarCaseMemory(journal, k=1, min_cases=1, min_decisive=1)
+    assert advisor.agent_records(as_of=1500) == {}
+    assert memory.recall(features, as_of=1500) is None
+    assert "smc_ict" in advisor.agent_records(as_of=2500)
+    recalled = memory.recall(features, as_of=2500)
+    assert recalled is not None and recalled["tp1_count"] == 1
