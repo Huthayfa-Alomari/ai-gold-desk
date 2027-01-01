@@ -98,7 +98,8 @@ def max_drawdown_r(r_values: Iterable[float]) -> dict[str, Any]:
     ``duration_trades`` counts trades from the equity peak to the trough;
     ``recovery_trades`` counts trades from the trough back to a NEW equity
     high (None when the curve is still underwater at the end of the
-    sample). Positions are 0-based indices into the original trade order.
+    sample). Trade positions are 0-based; the initial equity point is
+    reported as peak_trade = -1 when it is the drawdown peak.
     """
     r = _r_array(r_values)
     n = int(len(r))
@@ -145,8 +146,10 @@ def expectancy_suite(r_values: Iterable[float]) -> dict[str, Any]:
     if n == 0:
         return {"trades": 0, "expectancy_r": None, "stdev_r": None,
                 "expectancy_ci95": None, "win_rate": None,
-                "win_rate_wilson_95": None, "net_r": None,
-                "profit_factor": pf, "payoff_ratio": None}
+                "win_rate_wilson_95": None, "winning_trades": 0,
+                "losing_trades": 0, "flat_trades": 0,
+                "average_win_r": None, "average_loss_r": None,
+                "net_r": None, "profit_factor": pf, "payoff_ratio": None}
     mean = float(r.mean())
     std = float(r.std(ddof=1)) if n > 1 else None
     if std is not None and std > 0:
