@@ -27,7 +27,7 @@ def journal(tmp_path, monkeypatch):
 
 
 def cycle(journal, *, at, agents, outcome, blocked=False, direction="BUY",
-          session="newyork_am"):
+          session="newyork_am", outcome_at=None):
     """One completed decisive cycle with per-agent first-round views."""
     initial = {role: {"direction": view[0], "confidence": view[1],
                       "thesis": "t", "evidence": [], "invalidation": "i",
@@ -41,6 +41,8 @@ def cycle(journal, *, at, agents, outcome, blocked=False, direction="BUY",
                    "chair_verdict": {},
                    "final_decision": {"decision": direction, "confidence": 60}},
         signal={"decision": direction})
+    if outcome_at is not None:
+        journal.clock.now = float(outcome_at)
     journal.record_outcome(did, {"outcome": outcome})
     return did
 
@@ -176,3 +178,10 @@ def test_render_html_shows_both_views(journal):
     html = perf.render_html()
     assert "Agreement accuracy" in html and "Independent accuracy" in html
     assert "25.0%" in html                    # the dissenter's independent view
+
+
+def test_agent_performance_does_not_see_future_outcome(journal):
+    cycle(journal, at=1000, agents=AGREEMENT, outcome="TP1", outcome_at=2000)
+    perf = AgentPerformance(journal, min_sample=1)
+    assert perf.agent_report(as_of=1500)["agents"] == {}
+    assert perf.agent_report(as_of=2500)["agents"]["smc_ict"]["sample"] == 1
