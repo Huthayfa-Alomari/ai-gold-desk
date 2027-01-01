@@ -27,14 +27,24 @@ MIN_GROUP_SAMPLE = 5              # below this a pattern says nothing
 DEFAULT_STALE_DAYS = 7            # unresolved directional decision age
 
 
-def _completed(journal, limit: int = 2000) -> list[dict]:
-    """Decisions with graded outcomes, newest first, full records."""
+def _completed(journal, page_size: int = 500) -> list[dict]:
+    """All decisions with graded outcomes, newest first, full records.
+
+    Page through the journal instead of silently truncating analysis at
+    the most recent 2,000 decisions.
+    """
     out = []
-    for row in journal.list_decisions(limit=limit):
-        if not row["has_outcome"]:
-            continue
-        record = journal.get_decision(row["decision_id"]) or {}
-        out.append(record)
+    offset = 0
+    while True:
+        page = journal.list_decisions(limit=page_size, offset=offset)
+        for row in page:
+            if not row["has_outcome"]:
+                continue
+            record = journal.get_decision(row["decision_id"]) or {}
+            out.append(record)
+        if len(page) < page_size:
+            break
+        offset += page_size
     return out
 
 
@@ -263,19 +273,19 @@ def hypothesis_staleness(journal, now_ts: float,
     the hypothesis has aged out and should be treated as expired."""
     stale: list[dict] = []
     pending = 0
-    for row in journal.list_decisions(limit=2000):
-        if row["has_outcome"]:
-            continue
-        record = journal.get_decision(row["decision_id"]) or {}
-        signal = record.get("signal") or {}
-        if signal.get("decision") not in {"BUY", "SELL"}:
-            continue
-        pending += 1
-        age_days = (now_ts - float(record["created_at"])) / 86400.0
-        if age_days >= stale_days:
-            stale.append({"decision_id": record["decision_id"],
-                          "age_days": round(age_days, 1),
-                          "created_at": record["created_at"]})
+    page_size, offset = 500, 0
+    while True:
+        page = journal.ungraded_decisions(limit=page_size, offset=offset)
+        for row in page:
+            pending += 1
+            age_days = (now_ts - float(row["created_at"])) / 86400.0
+            if age_days >= stale_days:
+                stale.append({"decision_id": row["decision_id"],
+                              "age_days": round(age_days, 1),
+                              "created_at": row["created_at"]})
+        if len(page) < page_size:
+            break
+        offset += page_size
     return {"pending_directional": pending, "stale_days": stale_days,
             "stale": stale}
 
