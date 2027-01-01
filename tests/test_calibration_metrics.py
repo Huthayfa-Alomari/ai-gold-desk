@@ -112,7 +112,8 @@ def journal(tmp_path, monkeypatch):
     return j
 
 
-def seed_decision(journal, *, confidence, direction="BUY", at, outcome):
+def seed_decision(journal, *, confidence, direction="BUY", at, outcome,
+                  outcome_at=None):
     """A completed decision: stated confidence + graded outcome."""
     journal.clock.now = at
     did = journal.record_cycle(
@@ -122,6 +123,8 @@ def seed_decision(journal, *, confidence, direction="BUY", at, outcome):
         signal={"decision": direction, "entry_reference": 2000.0,
                 "stop_loss": 1995.0, "take_profit": 2010.0,
                 "entry_type": "MARKET", "as_of": 1_000})
+    if outcome_at is not None:
+        journal.clock.now = outcome_at
     journal.record_outcome(did, {"outcome": outcome,
                                  "hypothetical_research_outcome": True})
     return did
@@ -170,3 +173,11 @@ def test_decision_calibration_reliable_on_rich_history(journal):
     assert result["reliable"] is True
     assert result["calibrated_probability"] == pytest.approx(0.5, abs=0.01)
     assert result["basis"]["bucket"] == "60-80"
+
+
+def test_decision_records_do_not_use_outcomes_not_known_at_as_of(journal):
+    seed_decision(journal, confidence=75, at=1000.0,
+                  outcome="TP1", outcome_at=2000.0)
+    assert decision_records(journal, as_of=1500.0) == []
+    assert decision_records(journal, as_of=2500.0) == [
+        {"confidence": 75.0, "win": True}]
